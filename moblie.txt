@@ -1,2050 +1,1003 @@
 --!nonstrict
--- PhoomDev / phm.dev - Fluent UI (PC + Mobile) | v3.1 (GUI draw fallback สำหรับมือถือ)
--- Rainbow Target Reticle + Wall Check + Sticky Lock + Cached ESP + Aimbot Whitelist
---
--- ต้องใช้ executor ที่รองรับ Luau สมัยใหม่ (type annotation, continue, +=, ::)
--- ถ้า executor เก่าแล้ว syntax error ที่บรรทัด type/continue นั่นคือสาเหตุ
-
--- ============================================================================
--- [0] BOOTSTRAP: กันรันซ้ำ + โหลด UI ก่อน (ถ้าโหลดไม่ได้ จะไม่เริ่ม loop ใดๆ)
--- ============================================================================
-local FLUENT_URL = "https://github.com/dawid-scripts/Fluent/releases/latest/download/main.lua"
-local SAVE_MANAGER_URL = "https://raw.githubusercontent.com/dawid-scripts/Fluent/master/Addons/SaveManager.lua"
-local INTERFACE_MANAGER_URL = "https://raw.githubusercontent.com/dawid-scripts/Fluent/master/Addons/InterfaceManager.lua"
-
-local Env = (getgenv and getgenv()) or _G
-if Env.PhoomDevUnload then
-	pcall(Env.PhoomDevUnload)
-	Env.PhoomDevUnload = nil
-end
-
-local okUi, Fluent = pcall(function()
-	return loadstring(game:HttpGet(FLUENT_URL))()
-end)
-if not okUi or not Fluent then
-	warn("[PhoomDev] โหลด Fluent UI ไม่สำเร็จ: " .. tostring(Fluent))
-	return
-end
-
--- Addons (ไม่บังคับ: ถ้าโหลดไม่ได้ สคริปต์ยังทำงานได้ แค่ไม่มีแท็บ Settings)
-local SaveManager, InterfaceManager = nil, nil
-pcall(function()
-	SaveManager = loadstring(game:HttpGet(SAVE_MANAGER_URL))()
-end)
-pcall(function()
-	InterfaceManager = loadstring(game:HttpGet(INTERFACE_MANAGER_URL))()
-end)
-
+-- PhoomDev / phm.dev - WindUI (PC + Mobile)
+-- v10: Show Only Closest Target Pointer
 
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
 local TeleportService = game:GetService("TeleportService")
 local HttpService = game:GetService("HttpService")
 local UserInputService = game:GetService("UserInputService")
-local Camera = workspace.CurrentCamera
+local Workspace = workspace
 
 local LocalPlayer = Players.LocalPlayer
 
--- ============================================================================
--- [0.5] DRAW BACKEND: Drawing API (PC) หรือ GUI Fallback (มือถือ)
--- executor มือถือหลายตัวไม่มี Drawing หรือมีแต่ไม่วาดจริง ทำให้ ESP/FOV ไม่ขึ้น
--- ตัวนี้จำลอง Drawing.new ด้วย Frame/TextLabel ใช้ property ชื่อเดียวกันทั้งหมด
--- บังคับโหมดเองได้ก่อนรันสคริปต์:
---   getgenv().PhoomDevForceGuiDraw = true   -- ใช้ GUI เสมอ
---   getgenv().PhoomDevForceGuiDraw = false  -- ใช้ Drawing เสมอ (ถ้ามี)
--- ============================================================================
-local IS_MOBILE = UserInputService.TouchEnabled and not UserInputService.KeyboardEnabled
-
-local GuiDraw = {}
-do
-	local DrawGui: ScreenGui? = nil
-
-	local function getDrawGui(): ScreenGui
-		if DrawGui and DrawGui.Parent then
-			return DrawGui
-		end
-		local g = Instance.new("ScreenGui")
-		g.Name = "PhoomDev_Draw"
-		g.IgnoreGuiInset = true -- ให้พิกัดตรงกับ WorldToViewportPoint / GetMouseLocation
-		g.ResetOnSpawn = false
-		g.DisplayOrder = 999
-		g.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
-		local parented = false
-		if gethui then
-			parented = pcall(function()
-				g.Parent = gethui()
-			end)
-		end
-		if not parented or not g.Parent then
-			pcall(function()
-				g.Parent = game:GetService("CoreGui")
-			end)
-		end
-		if not g.Parent then
-			g.Parent = LocalPlayer:WaitForChild("PlayerGui")
-		end
-		DrawGui = g
-		return g
-	end
-
-	local FONT_MAP = {
-		[0] = Enum.Font.Gotham,
-		[1] = Enum.Font.SourceSans,
-		[2] = Enum.Font.GothamMedium,
-		[3] = Enum.Font.Code,
-	}
-
-	function GuiDraw.new(kind: string): any
-		local props = {
-			Visible = false,
-			Color = Color3.new(1, 1, 1),
-			Transparency = 1, -- แบบ Drawing: 1 = ทึบ, 0 = ใส
-			Thickness = 1,
-			ZIndex = 1,
-			From = Vector2.zero,
-			To = Vector2.zero,
-			Position = Vector2.zero,
-			Size = (kind == "Text") and 13 or Vector2.zero,
-			Filled = false,
-			Radius = 0,
-			NumSides = 0,
-			Text = "",
-			Center = false,
-			Outline = false,
-			Font = 0,
-		}
-
-		local inst: GuiObject
-		local stroke: UIStroke? = nil
-		if kind == "Text" then
-			local label = Instance.new("TextLabel")
-			label.BackgroundTransparency = 1
-			label.AutomaticSize = Enum.AutomaticSize.XY
-			label.Size = UDim2.fromOffset(0, 0)
-			label.TextStrokeColor3 = Color3.new(0, 0, 0)
-			label.TextStrokeTransparency = 1
-			label.RichText = false
-			inst = label
-		else
-			local frame = Instance.new("Frame")
-			frame.BorderSizePixel = 0
-			frame.BackgroundColor3 = Color3.new(1, 1, 1)
-			if kind == "Line" or kind == "Circle" then
-				frame.AnchorPoint = Vector2.new(0.5, 0.5)
-			end
-			if kind == "Square" or kind == "Circle" then
-				local s = Instance.new("UIStroke")
-				s.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
-				s.Parent = frame
-				stroke = s
-			end
-			if kind == "Circle" then
-				local corner = Instance.new("UICorner")
-				corner.CornerRadius = UDim.new(1, 0)
-				corner.Parent = frame
-			end
-			inst = frame
-		end
-		inst.Visible = false
-		inst.Parent = getDrawGui()
-
-		local function applyGeom()
-			if kind == "Line" then
-				local a, b = props.From, props.To
-				local d = b - a
-				inst.Position = UDim2.fromOffset((a.X + b.X) * 0.5, (a.Y + b.Y) * 0.5)
-				inst.Size = UDim2.fromOffset(d.Magnitude, props.Thickness)
-				inst.Rotation = math.deg(math.atan2(d.Y, d.X))
-			elseif kind == "Square" then
-				inst.Position = UDim2.fromOffset(props.Position.X, props.Position.Y)
-				inst.Size = UDim2.fromOffset(props.Size.X, props.Size.Y)
-			elseif kind == "Circle" then
-				local r = props.Radius
-				inst.Position = UDim2.fromOffset(props.Position.X, props.Position.Y)
-				inst.Size = UDim2.fromOffset(r * 2, r * 2)
-			else -- Text
-				inst.Position = UDim2.fromOffset(props.Position.X, props.Position.Y)
-			end
-		end
-
-		local function applyStyle()
-			local alpha = 1 - math.clamp(props.Transparency, 0, 1)
-			inst.ZIndex = props.ZIndex
-			if kind == "Text" then
-				local label = inst :: TextLabel
-				label.Text = props.Text
-				label.TextSize = props.Size
-				label.Font = FONT_MAP[props.Font] or Enum.Font.Gotham
-				label.TextColor3 = props.Color
-				label.TextTransparency = alpha
-				label.TextStrokeTransparency = props.Outline and alpha or 1
-				label.AnchorPoint = props.Center and Vector2.new(0.5, 0) or Vector2.zero
-			elseif kind == "Line" then
-				inst.BackgroundColor3 = props.Color
-				inst.BackgroundTransparency = alpha
-			elseif stroke then -- Square / Circle
-				if props.Filled then
-					inst.BackgroundColor3 = props.Color
-					inst.BackgroundTransparency = alpha
-					stroke.Enabled = false
-				else
-					inst.BackgroundTransparency = 1
-					stroke.Enabled = true
-					stroke.Color = props.Color
-					stroke.Thickness = props.Thickness
-					stroke.Transparency = alpha
-				end
-			end
-		end
-
-		local GEOM_KEYS = { From = true, To = true, Position = true, Radius = true }
-
-		local obj = {}
-		function obj.Remove(_self)
-			inst:Destroy()
-		end
-		obj.Destroy = obj.Remove
-
-		setmetatable(obj, {
-			__index = function(_, key)
-				if key == "TextBounds" then
-					return (kind == "Text") and (inst :: TextLabel).TextBounds or Vector2.zero
-				end
-				return props[key]
-			end,
-			__newindex = function(_, key, value)
-				if props[key] == value then
-					return
-				end
-				props[key] = value
-				if key == "Visible" then
-					inst.Visible = value == true
-				elseif GEOM_KEYS[key] or (key == "Size" and kind ~= "Text") or (key == "Thickness" and kind == "Line") then
-					applyGeom()
-				else
-					applyStyle()
-				end
-			end,
-		})
-
-		applyGeom()
-		applyStyle()
-		return obj
-	end
-
-	function GuiDraw.DestroyAll()
-		if DrawGui then
-			DrawGui:Destroy()
-			DrawGui = nil
-		end
-	end
-end
-
-local function hasDrawingApi(): boolean
-	if type(Drawing) ~= "table" or type(Drawing.new) ~= "function" then
-		return false
-	end
-	local ok, probe = pcall(Drawing.new, "Line")
-	if ok and probe then
-		pcall(function()
-			probe:Remove()
-		end)
-		return true
-	end
-	return false
-end
-
-local USE_GUI_DRAW: boolean
-if Env.PhoomDevForceGuiDraw == true then
-	USE_GUI_DRAW = true
-elseif Env.PhoomDevForceGuiDraw == false then
-	USE_GUI_DRAW = not hasDrawingApi()
-else
-	-- มือถือใช้ GUI เสมอ (Drawing บนมือถือมักไม่วาด) / PC ใช้ Drawing ถ้ามี
-	USE_GUI_DRAW = IS_MOBILE or not hasDrawingApi()
-end
-
-local Draw = USE_GUI_DRAW and GuiDraw or Drawing
+local Camera = Workspace.CurrentCamera
+Workspace:GetPropertyChangedSignal("CurrentCamera"):Connect(function()
+    Camera = Workspace.CurrentCamera
+end)
 
 -- ============================================================================
--- [1] CUSTOM MAP HOOKS (แก้ให้ตรงกับแมปได้)
+-- [1] MAP HOOKS
 -- ============================================================================
 local MapHooks = {
-	IsTargetValid = function(player: Player, character: Model, humanoid: Humanoid): boolean
-		if humanoid.Health <= 0 then
-			return false
-		end
-		if character:FindFirstChildOfClass("ForceField") then
-			return false
-		end
-		return true
-	end,
+    IsTargetValid = function(_player: Player, character: Model, humanoid: Humanoid): boolean
+        if humanoid.Health <= 0 then return false end
+        if character:FindFirstChildWhichIsA("ForceField", true) then return false end
+        return true
+    end,
 }
 
 -- ============================================================================
--- [2] TYPES & CENTRAL STATE
+-- [2] TYPES, CONSTANTS & STATE
 -- ============================================================================
-type OriginalPartData = {
-	Size: Vector3,
-	Transparency: number,
-	Color: Color3,
-	Material: any,
-	CanCollide: boolean,
+type EspDrawings = {
+    BoxOutline: any, Box: any,
+    HealthBg: any, HealthBar: any,
+    NameText: any, DistText: any,
+    SkeletonLines: { any },
+    Highlight: Highlight?,
+    Hidden: boolean,
+}
+
+type PointerDrawings = {
+    Line: any,
+    Label: any,
+}
+
+local R15_BONES = {
+    { "Head", "UpperTorso" }, { "UpperTorso", "LowerTorso" },
+    { "UpperTorso", "LeftUpperArm" }, { "LeftUpperArm", "LeftLowerArm" },
+    { "LeftLowerArm", "LeftHand" },
+    { "UpperTorso", "RightUpperArm" }, { "RightUpperArm", "RightLowerArm" },
+    { "RightLowerArm", "RightHand" },
+    { "LowerTorso", "LeftUpperLeg" }, { "LeftUpperLeg", "LeftLowerLeg" },
+    { "LeftLowerLeg", "LeftFoot" },
+    { "LowerTorso", "RightUpperLeg" }, { "RightUpperLeg", "RightLowerLeg" },
+    { "RightLowerLeg", "RightFoot" },
+}
+local R6_BONES = {
+    { "Head", "Torso" }, { "Torso", "Left Arm" },
+    { "Torso", "Right Arm" }, { "Torso", "Left Leg" }, { "Torso", "Right Leg" },
+}
+local MAX_BONES = math.max(#R15_BONES, #R6_BONES)
+local LIMB_NAMES = {
+    "Head", "HumanoidRootPart", "UpperTorso", "LowerTorso", "Torso",
+    "LeftUpperArm", "LeftLowerArm", "RightUpperArm", "RightLowerArm",
+    "LeftUpperLeg", "LeftLowerLeg", "RightUpperLeg", "RightLowerLeg",
+    "Left Arm", "Right Arm", "Left Leg", "Right Leg",
+}
+
+local CORNER_OFFSETS = {
+    Vector3.new(-1, -1, -1), Vector3.new(1, 1, 1),
+    Vector3.new(-1, 1, -1), Vector3.new(1, -1, 1),
 }
 
 local DefaultConfig = {
-	WalkSpeed = 16,
-	WalkSpeedEnabled = false,
-	JumpPower = 50,
-	JumpPowerEnabled = false,
-	NoClip = false,
-	-- Visuals
-	EspBox = false,
-	EspName = false,
-	EspHealth = false,
-	EspDistance = false,
-	EspSkeleton = false,
-	EspChams = false,
-	RainbowChams = false,
-	EspTeamCheck = false,
-	BoxColor = Color3.fromRGB(255, 255, 255),
-	SkeletonColor = Color3.fromRGB(255, 255, 255),
-	ChamsColor = Color3.fromRGB(255, 25, 25),
-	ChamsTransparency = 0.45,
-	RainbowSpeed = 0.35,
-	-- Aimbot
-	AimbotEnabled = false,
-	AimbotMobileAuto = false,
-	AimbotShowTarget = true,
-	AimbotTracer = true,
-	AimbotPart = "Head",
-	AimbotSmooth = 4,
-	AimbotWallCheck = true,
-	AimbotSticky = true,
-	AimbotFovEnabled = false,
-	AimbotRainbowFov = true,
-	AimbotFovRadius = 120,
-	AimbotFovColor = Color3.fromRGB(255, 255, 255),
-	AimbotLockColor = Color3.fromRGB(255, 65, 65),
-	AimbotTeamCheck = false,
-	-- Hitbox
-	HitboxEnabled = false,
-	HitboxPart = "HumanoidRootPart",
-	HitboxSize = 8,
-	HitboxTransparency = 0.65,
-	HitboxColor = Color3.fromRGB(0, 170, 255),
-	HitboxCanCollide = false,
-	HitboxTeamCheck = false,
+    WalkSpeed = 16, WalkSpeedEnabled = false,
+    JumpPower = 50, JumpPowerEnabled = false,
+    NoClip = false,
+    EspBox = false, EspName = false, EspHealth = false,
+    EspDistance = false, EspSkeleton = false, EspChams = false,
+    EspTeamCheck = false,
+    BoxColor = Color3.fromRGB(255, 255, 255),
+    SkeletonColor = Color3.fromRGB(255, 255, 255),
+    ChamsColor = Color3.fromRGB(255, 25, 25),
+    ChamsTransparency = 0.40,
+    AimbotEnabled = false, AimbotMobileAuto = false,
+    AimbotPart = "Head",
+    AimbotSmooth = 4,
+    AimbotFovEnabled = false, AimbotFovRadius = 120,
+    AimbotFovColor = Color3.fromRGB(0, 255, 100),
+    AimbotTeamCheck = false,
+    AimbotMaxDistance = 500,
+    FovRainbow = false,
+    FovRainbowSpeed = 0.5,
+    PointerEnabled = true,
+    PointerColor = Color3.fromRGB(0, 255, 100),
 }
 
 local State = {
-	Unloaded = false,
-	LockedPlayer = nil :: Player?,
-	-- Registries
-	Connections = {} :: { RBXScriptConnection },
-	EspCache = {} :: { [Player]: any },
-	HitboxCache = {} :: { [Instance]: OriginalPartData },
-	-- Aimbot whitelist: UserId ของคนที่ไม่ต้องล็อก (เก็บเป็น UserId เปลี่ยนชื่อ/ออกแล้วกลับมาก็ยังจำได้)
-	AimbotWhitelist = {} :: { [number]: boolean },
+    Unloaded = false,
+    WalkSpeed = DefaultConfig.WalkSpeed, WalkSpeedEnabled = DefaultConfig.WalkSpeedEnabled,
+    JumpPower = DefaultConfig.JumpPower, JumpPowerEnabled = DefaultConfig.JumpPowerEnabled,
+    NoClip = DefaultConfig.NoClip,
+    EspBox = DefaultConfig.EspBox, EspName = DefaultConfig.EspName,
+    EspHealth = DefaultConfig.EspHealth, EspDistance = DefaultConfig.EspDistance,
+    EspSkeleton = DefaultConfig.EspSkeleton, EspChams = DefaultConfig.EspChams,
+    EspTeamCheck = DefaultConfig.EspTeamCheck,
+    BoxColor = DefaultConfig.BoxColor,
+    SkeletonColor = DefaultConfig.SkeletonColor,
+    ChamsColor = DefaultConfig.ChamsColor,
+    ChamsTransparency = DefaultConfig.ChamsTransparency,
+    AimbotEnabled = DefaultConfig.AimbotEnabled, AimbotMobileAuto = DefaultConfig.AimbotMobileAuto,
+    AimbotPart = DefaultConfig.AimbotPart,
+    AimbotSmooth = DefaultConfig.AimbotSmooth,
+    AimbotFovEnabled = DefaultConfig.AimbotFovEnabled, AimbotFovRadius = DefaultConfig.AimbotFovRadius,
+    AimbotFovColor = DefaultConfig.AimbotFovColor,
+    AimbotTeamCheck = DefaultConfig.AimbotTeamCheck,
+    AimbotMaxDistance = DefaultConfig.AimbotMaxDistance,
+    FovRainbow = DefaultConfig.FovRainbow,
+    FovRainbowSpeed = DefaultConfig.FovRainbowSpeed,
+    PointerEnabled = DefaultConfig.PointerEnabled,
+    PointerColor = DefaultConfig.PointerColor,
+    
+    IgnoredPlayers = {} :: { [string]: boolean },
+    
+    Connections = {} :: { RBXScriptConnection },
+    EspCache = {} :: { [Player]: EspDrawings },
+    PointerCache = {} :: { [Player]: PointerDrawings },
 }
-for key, value in pairs(DefaultConfig) do
-	State[key] = value
-end
 
+setmetatable(State.Connections, { __mode = "k" })
 local function trackConnection(conn: RBXScriptConnection): RBXScriptConnection
-	table.insert(State.Connections, conn)
-	return conn
+    table.insert(State.Connections, conn)
+    return conn
 end
 
 local function clearConnections()
-	for _, conn in ipairs(State.Connections) do
-		if conn.Connected then
-			conn:Disconnect()
-		end
-	end
-	table.clear(State.Connections)
+    for _, conn in ipairs(State.Connections) do
+        if conn.Connected then pcall(function() conn:Disconnect() end) end
+    end
+    table.clear(State.Connections)
 end
 
-local function getSmoothRainbowColor(offset: number?): Color3
-	local hue = ((os.clock() * State.RainbowSpeed) + (offset or 0)) % 1
-	return Color3.fromHSV(hue, 0.85, 1)
-end
-
--- สีรุ้งของแต่ละคนคงที่ ไม่กระโดดเมื่อมีคนเข้า/ออก
-local function playerHue(player: Player): number
-	return (player.UserId % 97) / 97
+local function isIgnored(player: Player): boolean
+    return State.IgnoredPlayers[player.Name] == true
 end
 
 local function isEnemyPlayer(player: Player, checkTeam: boolean): boolean
-	if not checkTeam then
-		return true
-	end
-	local myTeam = LocalPlayer.Team
-	local theirTeam = player.Team
-	if myTeam == nil or theirTeam == nil then
-		return true
-	end
-	return myTeam ~= theirTeam
+    if isIgnored(player) then return false end
+    if not checkTeam then return true end
+    local myTeam = LocalPlayer.Team
+    local theirTeam = player.Team
+    if myTeam == nil or theirTeam == nil then return true end
+    return myTeam ~= theirTeam
 end
 
-local function isAimWhitelisted(player: Player): boolean
-	return State.AimbotWhitelist[player.UserId] == true
+local function findPartCompat(character: Model, name: string): BasePart?
+    local part = character:FindFirstChild(name)
+    if part and part:IsA("BasePart") then return part end
+    local noSpace = name:gsub("%s+", "")
+    if noSpace ~= name then
+        part = character:FindFirstChild(noSpace)
+        if part and part:IsA("BasePart") then return part end
+    end
+    return nil
 end
 
 local function getBodyPart(character: Model, partChoice: string): BasePart?
-	if partChoice == "Torso" then
-		local upper = character:FindFirstChild("UpperTorso")
-		if upper and upper:IsA("BasePart") then
-			return upper
-		end
-		local torso = character:FindFirstChild("Torso")
-		if torso and torso:IsA("BasePart") then
-			return torso
-		end
-		return nil
-	end
-	local part = character:FindFirstChild(partChoice)
-	if part and part:IsA("BasePart") then
-		return part
-	end
-	return nil
+    if partChoice == "Torso" then
+        local upper = character:FindFirstChild("UpperTorso")
+        if upper and upper:IsA("BasePart") then return upper end
+        local torso = character:FindFirstChild("Torso")
+        if torso and torso:IsA("BasePart") then return torso end
+        return nil
+    end
+    return findPartCompat(character, partChoice)
 end
 
 -- ============================================================================
--- [3] ESP (cache part, limb-fitted box, skeleton, chams)
+-- [3] ESP SYSTEM
 -- ============================================================================
-local R15_BONES = {
-	{ "Head", "UpperTorso" },
-	{ "UpperTorso", "LowerTorso" },
-	{ "UpperTorso", "LeftUpperArm" },
-	{ "LeftUpperArm", "LeftLowerArm" },
-	{ "LeftLowerArm", "LeftHand" },
-	{ "UpperTorso", "RightUpperArm" },
-	{ "RightUpperArm", "RightLowerArm" },
-	{ "RightLowerArm", "RightHand" },
-	{ "LowerTorso", "LeftUpperLeg" },
-	{ "LeftUpperLeg", "LeftLowerLeg" },
-	{ "LeftLowerLeg", "LeftFoot" },
-	{ "LowerTorso", "RightUpperLeg" },
-	{ "RightUpperLeg", "RightLowerLeg" },
-	{ "RightLowerLeg", "RightFoot" },
-}
+local function hideDrawings(entry: EspDrawings)
+    if entry.Hidden then return end
+    entry.Hidden = true
+    entry.BoxOutline.Visible = false
+    entry.Box.Visible = false
+    entry.HealthBg.Visible = false
+    entry.HealthBar.Visible = false
+    entry.NameText.Visible = false
+    entry.DistText.Visible = false
+    for _, line in ipairs(entry.SkeletonLines) do line.Visible = false end
+    if entry.Highlight then entry.Highlight.Enabled = false end
+end
 
-local R6_BONES = {
-	{ "Head", "Torso" },
-	{ "Torso", "Left Arm" },
-	{ "Torso", "Right Arm" },
-	{ "Torso", "Left Leg" },
-	{ "Torso", "Right Leg" },
-}
-
-local LIMB_NAMES = {
-	"Head", "HumanoidRootPart", "UpperTorso", "LowerTorso", "Torso",
-	"LeftUpperArm", "LeftLowerArm", "LeftHand",
-	"RightUpperArm", "RightLowerArm", "RightHand",
-	"LeftUpperLeg", "LeftLowerLeg", "LeftFoot",
-	"RightUpperLeg", "RightLowerLeg", "RightFoot",
-	"Left Arm", "Right Arm", "Left Leg", "Right Leg",
-}
-
-local MAX_BONES = #R15_BONES
-local MAX_HIGHLIGHTS = 30 -- Roblox เรนเดอร์ Highlight พร้อมกันได้ประมาณ 31 อัน
-
-local function hideDrawings(entry)
-	entry.BoxOutline.Visible = false
-	entry.Box.Visible = false
-	entry.HealthBg.Visible = false
-	entry.HealthBar.Visible = false
-	entry.NameText.Visible = false
-	entry.DistText.Visible = false
-	for _, line in ipairs(entry.SkeletonLines) do
-		line.Visible = false
-	end
-	if entry.Highlight then
-		entry.Highlight.Enabled = false
-	end
+local function showDrawings(entry: EspDrawings)
+    entry.Hidden = false
 end
 
 local function removeEspForPlayer(player: Player)
-	local entry = State.EspCache[player]
-	if not entry then
-		return
-	end
-	pcall(function()
-		entry.BoxOutline:Remove()
-		entry.Box:Remove()
-		entry.HealthBg:Remove()
-		entry.HealthBar:Remove()
-		entry.NameText:Remove()
-		entry.DistText:Remove()
-		for _, line in ipairs(entry.SkeletonLines) do
-			line:Remove()
-		end
-	end)
-	if entry.Highlight then
-		entry.Highlight:Destroy()
-	end
-	State.EspCache[player] = nil
+    local entry = State.EspCache[player]
+    if not entry then return end
+    pcall(function()
+        entry.BoxOutline:Remove()
+        entry.Box:Remove()
+        entry.HealthBg:Remove()
+        entry.HealthBar:Remove()
+        entry.NameText:Remove()
+        entry.DistText:Remove()
+        for _, line in ipairs(entry.SkeletonLines) do line:Remove() end
+    end)
+    if entry.Highlight then pcall(function() entry.Highlight:Destroy() end) end
+    State.EspCache[player] = nil
 end
 
 local function clearAllEsp()
-	for player in pairs(State.EspCache) do
-		removeEspForPlayer(player)
-	end
+    for player in pairs(State.EspCache) do
+        removeEspForPlayer(player)
+    end
 end
 
-local function getOrCreateEsp(player: Player)
-	local existing = State.EspCache[player]
-	if existing then
-		return existing
-	end
-
-	local boxOutline = Draw.new("Square")
-	boxOutline.Thickness = 2
-	boxOutline.Color = Color3.fromRGB(0, 0, 0)
-	boxOutline.Filled = false
-	boxOutline.Visible = false
-
-	local box = Draw.new("Square")
-	box.Thickness = 1
-	box.Color = State.BoxColor
-	box.Filled = false
-	box.Visible = false
-
-	local healthBg = Draw.new("Line")
-	healthBg.Thickness = 3
-	healthBg.Color = Color3.fromRGB(15, 15, 15)
-	healthBg.Visible = false
-
-	local healthBar = Draw.new("Line")
-	healthBar.Thickness = 1.5
-	healthBar.Color = Color3.fromRGB(0, 255, 90)
-	healthBar.Visible = false
-
-	local nameText = Draw.new("Text")
-	nameText.Size = 13
-	nameText.Center = true
-	nameText.Outline = true
-	nameText.Color = Color3.fromRGB(255, 255, 255)
-	nameText.Font = 2
-	nameText.Visible = false
-
-	local distText = Draw.new("Text")
-	distText.Size = 12
-	distText.Center = true
-	distText.Outline = true
-	distText.Color = Color3.fromRGB(220, 220, 220)
-	distText.Font = 2
-	distText.Visible = false
-
-	local skeletonLines = {}
-	for _ = 1, MAX_BONES do
-		local line = Draw.new("Line")
-		line.Thickness = 1.2
-		line.Color = State.SkeletonColor
-		line.Visible = false
-		table.insert(skeletonLines, line)
-	end
-
-	local entry = {
-		BoxOutline = boxOutline,
-		Box = box,
-		HealthBg = healthBg,
-		HealthBar = healthBar,
-		NameText = nameText,
-		DistText = distText,
-		SkeletonLines = skeletonLines,
-		Highlight = nil,
-		-- part cache
-		CachedChar = nil,
-		CacheStamp = 0,
-		PartList = {},
-		PartMap = {},
-	}
-
-	State.EspCache[player] = entry
-	return entry
+local function getOrCreateEsp(player: Player): EspDrawings
+    local existing = State.EspCache[player]
+    if existing then return existing end
+    
+    local boxOutline = Drawing.new("Square")
+    boxOutline.Thickness = 2
+    boxOutline.Color = Color3.new(0, 0, 0)
+    boxOutline.Filled = false
+    boxOutline.Visible = false
+    
+    local box = Drawing.new("Square")
+    box.Thickness = 1
+    box.Color = State.BoxColor
+    box.Filled = false
+    box.Visible = false
+    
+    local healthBg = Drawing.new("Line")
+    healthBg.Thickness = 3
+    healthBg.Color = Color3.fromRGB(15, 15, 15)
+    healthBg.Visible = false
+    
+    local healthBar = Drawing.new("Line")
+    healthBar.Thickness = 1.5
+    healthBar.Color = Color3.fromRGB(0, 255, 90)
+    healthBar.Visible = false
+    
+    local nameText = Drawing.new("Text")
+    nameText.Size = 13
+    nameText.Center = true
+    nameText.Outline = true
+    nameText.Color = Color3.new(1, 1, 1)
+    nameText.Font = 2
+    nameText.Visible = false
+    
+    local distText = Drawing.new("Text")
+    distText.Size = 12
+    distText.Center = true
+    distText.Outline = true
+    distText.Color = Color3.fromRGB(220, 220, 220)
+    distText.Font = 2
+    distText.Visible = false
+    
+    local skeletonLines = {}
+    for _ = 1, MAX_BONES do
+        local line = Drawing.new("Line")
+        line.Thickness = 1.2
+        line.Color = State.SkeletonColor
+        line.Visible = false
+        table.insert(skeletonLines, line)
+    end
+    
+    local entry: EspDrawings = {
+        BoxOutline = boxOutline, Box = box,
+        HealthBg = healthBg, HealthBar = healthBar,
+        NameText = nameText, DistText = distText,
+        SkeletonLines = skeletonLines,
+        Highlight = nil, Hidden = true,
+    }
+    State.EspCache[player] = entry
+    return entry
 end
 
--- cache อ้างอิง part ของตัวละคร แทนการ FindFirstChild ซ้ำๆ ทุกเฟรม
-local function refreshPartCache(entry, character: Model)
-	local now = os.clock()
-	if entry.CachedChar == character and (now - entry.CacheStamp) < 1.5 then
-		return
-	end
-	entry.CachedChar = character
-	entry.CacheStamp = now
-
-	local list, map = {}, {}
-	for _, name in ipairs(LIMB_NAMES) do
-		local part = character:FindFirstChild(name)
-		if part and part:IsA("BasePart") then
-			table.insert(list, part)
-			map[name] = part
-		end
-	end
-	entry.PartList = list
-	entry.PartMap = map
+local function computeLimbScreenBox(character: Model, rootPart: BasePart)
+    local minX, maxX = math.huge, -math.huge
+    local minY, maxY = math.huge, -math.huge
+    local validPoints = 0
+    local vp = Camera.ViewportSize
+    local marginX, marginY = vp.X * 0.15, vp.Y * 0.15
+    local loX, hiX = -marginX, vp.X + marginX
+    local loY, hiY = -marginY, vp.Y + marginY
+    
+    for _, limbName in ipairs(LIMB_NAMES) do
+        local part = findPartCompat(character, limbName)
+        if part then
+            local cf = part.CFrame
+            local half = part.Size * 0.5
+            for _, off in ipairs(CORNER_OFFSETS) do
+                local worldPt = cf:PointToWorldSpace(Vector3.new(half.X * off.X, half.Y * off.Y, half.Z * off.Z))
+                local screenPt, onScreen = Camera:WorldToViewportPoint(worldPt)
+                if screenPt.Z > 0 and onScreen and screenPt.X >= loX and screenPt.X <= hiX and screenPt.Y >= loY and screenPt.Y <= hiY then
+                    validPoints += 1
+                    if screenPt.X < minX then minX = screenPt.X end
+                    if screenPt.X > maxX then maxX = screenPt.X end
+                    if screenPt.Y < minY then minY = screenPt.Y end
+                    if screenPt.Y > maxY then maxY = screenPt.Y end
+                end
+            end
+        end
+    end
+    if validPoints < 4 or minX == math.huge then return nil, nil, nil, nil, nil end
+    minX = math.clamp(minX, 0, vp.X); maxX = math.clamp(maxX, 0, vp.X)
+    minY = math.clamp(minY, 0, vp.Y); maxY = math.clamp(maxY, 0, vp.Y)
+    minX -= 3; minY -= 3; maxX += 3; maxY += 3
+    return minX, minY, math.max(maxX - minX, 10), math.max(maxY - minY, 14), (Camera.CFrame.Position - rootPart.Position).Magnitude
 end
 
-local function computeLimbScreenBox(partList: { BasePart }, rootPart: BasePart)
-	local minX, maxX = math.huge, -math.huge
-	local minY, maxY = math.huge, -math.huge
-	local validPoints = 0
-
-	for _, part in ipairs(partList) do
-		if part.Parent then
-			-- ใช้ขนาดเดิมก่อนโดน Hitbox ขยาย กล่อง ESP จะไม่บวม
-			local orig = State.HitboxCache[part]
-			local size = orig and orig.Size or part.Size
-			local cf = part.CFrame
-			local half = size * 0.5
-			local corners = {
-				cf:PointToWorldSpace(Vector3.new(-half.X, -half.Y, -half.Z)),
-				cf:PointToWorldSpace(Vector3.new(half.X, half.Y, half.Z)),
-				cf:PointToWorldSpace(Vector3.new(-half.X, half.Y, -half.Z)),
-				cf:PointToWorldSpace(Vector3.new(half.X, -half.Y, half.Z)),
-			}
-			for _, worldPt in ipairs(corners) do
-				local screenPt, onScreen = Camera:WorldToViewportPoint(worldPt)
-				if screenPt.Z > 0 and (onScreen or (screenPt.X > -1000 and screenPt.X < 4000)) then
-					validPoints += 1
-					if screenPt.X < minX then minX = screenPt.X end
-					if screenPt.X > maxX then maxX = screenPt.X end
-					if screenPt.Y < minY then minY = screenPt.Y end
-					if screenPt.Y > maxY then maxY = screenPt.Y end
-				end
-			end
-		end
-	end
-
-	if validPoints < 4 or minX == math.huge then
-		return nil, nil, nil, nil, nil
-	end
-
-	local pad = 3
-	minX -= pad
-	minY -= pad
-	maxX += pad
-	maxY += pad
-
-	local width = math.max(maxX - minX, 10)
-	local height = math.max(maxY - minY, 14)
-	local dist = (Camera.CFrame.Position - rootPart.Position).Magnitude
-	return minX, minY, width, height, dist
+local function updateSkeleton(entry: EspDrawings, character: Model, isR15: boolean)
+    if not State.EspSkeleton then
+        for _, line in ipairs(entry.SkeletonLines) do line.Visible = false end
+        return
+    end
+    local boneList = isR15 and R15_BONES or R6_BONES
+    for i = 1, MAX_BONES do
+        local line = entry.SkeletonLines[i]
+        local pair = boneList[i]
+        if not pair then line.Visible = false continue end
+        local p1 = findPartCompat(character, pair[1])
+        local p2 = findPartCompat(character, pair[2])
+        if p1 and p2 then
+            local s1, vis1 = Camera:WorldToViewportPoint(p1.Position)
+            local s2, vis2 = Camera:WorldToViewportPoint(p2.Position)
+            if s1.Z > 0 and s2.Z > 0 and (vis1 or vis2) then
+                line.From = Vector2.new(s1.X, s1.Y)
+                line.To = Vector2.new(s2.X, s2.Y)
+                line.Visible = true
+            else line.Visible = false end
+        else line.Visible = false end
+    end
 end
 
-local function updateSkeleton(entry, character: Model)
-	if not State.EspSkeleton then
-		for _, line in ipairs(entry.SkeletonLines) do
-			line.Visible = false
-		end
-		return
-	end
-
-	local map = entry.PartMap
-	local isR15 = map["UpperTorso"] ~= nil
-	local boneList = isR15 and R15_BONES or R6_BONES
-
-	for i = 1, MAX_BONES do
-		local line = entry.SkeletonLines[i]
-		local pair = boneList[i]
-		if not pair then
-			line.Visible = false
-			continue
-		end
-
-		local p1 = map[pair[1]]
-		local p2 = map[pair[2]]
-		if p1 and p2 and p1.Parent and p2.Parent then
-			local s1, vis1 = Camera:WorldToViewportPoint(p1.Position)
-			local s2, vis2 = Camera:WorldToViewportPoint(p2.Position)
-			if s1.Z > 0 and s2.Z > 0 and (vis1 or vis2) then
-				line.From = Vector2.new(s1.X, s1.Y)
-				line.To = Vector2.new(s2.X, s2.Y)
-				line.Color = State.SkeletonColor
-				line.Visible = true
-			else
-				line.Visible = false
-			end
-		else
-			line.Visible = false
-		end
-	end
-end
+local lastEspUpdate = 0
+local ESP_UPDATE_INTERVAL = 0.05
 
 local function updateEsp()
-	local chamsActive = State.EspChams or State.RainbowChams
-	local anyEnabled = State.EspBox or State.EspName or State.EspHealth or State.EspDistance or State.EspSkeleton or chamsActive
-	if not anyEnabled then
-		for _, entry in pairs(State.EspCache) do
-			hideDrawings(entry)
-		end
-		return
-	end
+    local now = os.clock()
+    if now - lastEspUpdate < ESP_UPDATE_INTERVAL then return end
+    lastEspUpdate = now
 
-	local myRoot = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart") :: BasePart?
-	local players = Players:GetPlayers()
-
-	-- ถ้าคนเกินเพดาน Highlight ให้เลือกเฉพาะคนที่ใกล้ที่สุด
-	local chamsAllowed: { [Player]: boolean }? = nil
-	if chamsActive and (#players - 1) > MAX_HIGHLIGHTS then
-		local camPos = Camera.CFrame.Position
-		local ranked = {}
-		for _, p in ipairs(players) do
-			if p ~= LocalPlayer then
-				local c = p.Character
-				local r = c and c:FindFirstChild("HumanoidRootPart") :: BasePart?
-				if r then
-					table.insert(ranked, { Player = p, Dist = (r.Position - camPos).Magnitude })
-				end
-			end
-		end
-		table.sort(ranked, function(a, b)
-			return a.Dist < b.Dist
-		end)
-		chamsAllowed = {}
-		for i = 1, math.min(MAX_HIGHLIGHTS, #ranked) do
-			chamsAllowed[ranked[i].Player] = true
-		end
-	end
-
-	for _, player in ipairs(players) do
-		if player == LocalPlayer then
-			continue
-		end
-
-		local entry = getOrCreateEsp(player)
-		if not isEnemyPlayer(player, State.EspTeamCheck) then
-			hideDrawings(entry)
-			continue
-		end
-
-		local character = player.Character
-		local rootPart = character and character:FindFirstChild("HumanoidRootPart") :: BasePart?
-		local humanoid = character and character:FindFirstChildOfClass("Humanoid")
-
-		if not character or not rootPart or not humanoid or not MapHooks.IsTargetValid(player, character, humanoid) then
-			hideDrawings(entry)
-			continue
-		end
-
-		refreshPartCache(entry, character)
-		local hue = playerHue(player)
-
-		local allowChams = chamsActive and (chamsAllowed == nil or chamsAllowed[player] == true)
-		if allowChams then
-			local hl = entry.Highlight
-			if not hl or not hl.Parent or hl.Adornee ~= character then
-				if hl then
-					hl:Destroy()
-				end
-				hl = Instance.new("Highlight")
-				hl.Name = "PhoomDev_Chams"
-				hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
-				hl.OutlineTransparency = 0.05
-				hl.Adornee = character
-				hl.Parent = character
-				entry.Highlight = hl
-			end
-			local activeChamsColor = State.RainbowChams and getSmoothRainbowColor(hue) or State.ChamsColor
-			hl.FillColor = activeChamsColor
-			hl.OutlineColor = activeChamsColor
-			hl.FillTransparency = State.ChamsTransparency
-			hl.Enabled = true
-		elseif entry.Highlight then
-			entry.Highlight.Enabled = false
-		end
-
-		updateSkeleton(entry, character)
-
-		local boxX, boxY, boxWidth, boxHeight, depthDist = computeLimbScreenBox(entry.PartList, rootPart)
-		if not boxX or not boxY or not boxWidth or not boxHeight then
-			entry.BoxOutline.Visible = false
-			entry.Box.Visible = false
-			entry.HealthBg.Visible = false
-			entry.HealthBar.Visible = false
-			entry.NameText.Visible = false
-			entry.DistText.Visible = false
-			continue
-		end
-
-		if State.EspBox then
-			entry.BoxOutline.Position = Vector2.new(boxX, boxY)
-			entry.BoxOutline.Size = Vector2.new(boxWidth, boxHeight)
-			entry.BoxOutline.Visible = true
-
-			entry.Box.Color = State.RainbowChams and getSmoothRainbowColor(hue) or State.BoxColor
-			entry.Box.Position = Vector2.new(boxX, boxY)
-			entry.Box.Size = Vector2.new(boxWidth, boxHeight)
-			entry.Box.Visible = true
-		else
-			entry.BoxOutline.Visible = false
-			entry.Box.Visible = false
-		end
-
-		if State.EspHealth then
-			local hpRatio = math.clamp(humanoid.Health / math.max(humanoid.MaxHealth, 1), 0, 1)
-			local barX = boxX - 5
-			local barTop = boxY
-			local barBot = boxY + boxHeight
-			local currentTop = barBot - (boxHeight * hpRatio)
-
-			entry.HealthBg.From = Vector2.new(barX, barTop - 1)
-			entry.HealthBg.To = Vector2.new(barX, barBot + 1)
-			entry.HealthBg.Visible = true
-
-			entry.HealthBar.From = Vector2.new(barX, currentTop)
-			entry.HealthBar.To = Vector2.new(barX, barBot)
-			entry.HealthBar.Color = Color3.fromRGB(
-				math.floor(255 * (1 - hpRatio)),
-				math.floor(255 * hpRatio),
-				40
-			)
-			entry.HealthBar.Visible = true
-		else
-			entry.HealthBg.Visible = false
-			entry.HealthBar.Visible = false
-		end
-
-		if State.EspName then
-			entry.NameText.Text = player.DisplayName
-			entry.NameText.Position = Vector2.new(boxX + (boxWidth * 0.5), boxY - 16)
-			entry.NameText.Visible = true
-		else
-			entry.NameText.Visible = false
-		end
-
-		if State.EspDistance then
-			local dist = myRoot and math.floor((rootPart.Position - myRoot.Position).Magnitude) or math.floor(depthDist or 0)
-			entry.DistText.Text = string.format("[%dm]", dist)
-			entry.DistText.Position = Vector2.new(boxX + (boxWidth * 0.5), boxY + boxHeight + 2)
-			entry.DistText.Visible = true
-		else
-			entry.DistText.Visible = false
-		end
-	end
+    local anyEnabled = State.EspBox or State.EspName or State.EspHealth or State.EspDistance or State.EspSkeleton or State.EspChams
+    if not anyEnabled then
+        for _, entry in pairs(State.EspCache) do hideDrawings(entry) end
+        return
+    end
+    local myRoot = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart") :: BasePart?
+    
+    for _, player in ipairs(Players:GetPlayers()) do
+        if player == LocalPlayer or not isEnemyPlayer(player, State.EspTeamCheck) then
+            local entry = State.EspCache[player]
+            if entry then hideDrawings(entry) end
+            continue
+        end
+        
+        local character = player.Character
+        local rootPart = character and character:FindFirstChild("HumanoidRootPart") :: BasePart?
+        local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+        if not character or not rootPart or not humanoid or not MapHooks.IsTargetValid(player, character, humanoid) then
+            local entry = State.EspCache[player]
+            if entry then hideDrawings(entry) end
+            continue
+        end
+        
+        local entry = getOrCreateEsp(player)
+        showDrawings(entry)
+        
+        if State.EspChams then
+            local hl = entry.Highlight
+            if not hl or not hl.Parent or hl.Adornee ~= character then
+                if hl then pcall(function() hl:Destroy() end) end
+                hl = Instance.new("Highlight")
+                hl.Name = "PhoomDev_Chams"
+                hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+                hl.OutlineTransparency = 0.1
+                hl.Adornee = character
+                hl.Parent = character
+                entry.Highlight = hl
+            end
+            hl.FillColor = State.ChamsColor
+            hl.OutlineColor = State.ChamsColor
+            hl.FillTransparency = State.ChamsTransparency
+            hl.Enabled = true
+        elseif entry.Highlight then entry.Highlight.Enabled = false end
+        
+        updateSkeleton(entry, character, character:FindFirstChild("UpperTorso") ~= nil)
+        local boxX, boxY, boxWidth, boxHeight, depthDist = computeLimbScreenBox(character, rootPart)
+        if not boxX then
+            entry.BoxOutline.Visible = false; entry.Box.Visible = false; entry.HealthBg.Visible = false
+            entry.HealthBar.Visible = false; entry.NameText.Visible = false; entry.DistText.Visible = false
+            continue
+        end
+        
+        if State.EspBox then
+            entry.BoxOutline.Position = Vector2.new(boxX, boxY); entry.BoxOutline.Size = Vector2.new(boxWidth, boxHeight); entry.BoxOutline.Visible = true
+            entry.Box.Color = State.BoxColor; entry.Box.Position = Vector2.new(boxX, boxY); entry.Box.Size = Vector2.new(boxWidth, boxHeight); entry.Box.Visible = true
+        else
+            entry.BoxOutline.Visible = false; entry.Box.Visible = false
+        end
+        
+        if State.EspHealth then
+            local hpRatio = math.clamp(humanoid.Health / math.max(humanoid.MaxHealth, 1), 0, 1)
+            local barX = boxX - 5
+            local currentTop = (boxY + boxHeight) - (boxHeight * hpRatio)
+            entry.HealthBg.From = Vector2.new(barX, boxY - 1); entry.HealthBg.To = Vector2.new(barX, boxY + boxHeight + 1); entry.HealthBg.Visible = true
+            entry.HealthBar.From = Vector2.new(barX, currentTop); entry.HealthBar.To = Vector2.new(barX, boxY + boxHeight)
+            entry.HealthBar.Color = Color3.fromRGB(math.floor(255 * (1 - hpRatio)), math.floor(255 * hpRatio), 40)
+            entry.HealthBar.Visible = true
+        else
+            entry.HealthBg.Visible = false; entry.HealthBar.Visible = false
+        end
+        
+        if State.EspName then
+            entry.NameText.Text = player.DisplayName; entry.NameText.Position = Vector2.new(boxX + boxWidth * 0.5, boxY - 16); entry.NameText.Visible = true
+        else entry.NameText.Visible = false end
+        
+        if State.EspDistance then
+            local dist = myRoot and math.floor((rootPart.Position - myRoot.Position).Magnitude) or math.floor(depthDist or 0)
+            entry.DistText.Text = string.format("[%dm]", dist); entry.DistText.Position = Vector2.new(boxX + boxWidth * 0.5, boxY + boxHeight + 2); entry.DistText.Visible = true
+        else entry.DistText.Visible = false end
+    end
 end
 
 -- ============================================================================
--- [4] AIMBOT + RAINBOW TARGET RETICLE
+-- [4] RAINBOW FOV, AIMBOT & POINTER LINES
 -- ============================================================================
-local AIM_BIND = "PhoomDev_Aim"
-local TRACER_SEGMENTS = 18
-local RING_DASHES = 12
-
-local AimDrawings: { any } = {}
-
-local function trackDrawing(obj: any): any
-	table.insert(AimDrawings, obj)
-	return obj
-end
-
-local function newLine(thickness: number): any
-	local l = trackDrawing(Draw.new("Line"))
-	l.Thickness = thickness
-	l.Visible = false
-	return l
-end
-
-local FovCircle = trackDrawing(Draw.new("Circle"))
-FovCircle.Thickness = 1.6
-FovCircle.NumSides = 72
+local FovCircle = Drawing.new("Circle")
+FovCircle.Thickness = 1.5
+FovCircle.NumSides = 64
 FovCircle.Radius = State.AimbotFovRadius
 FovCircle.Color = State.AimbotFovColor
 FovCircle.Filled = false
 FovCircle.Visible = false
 
--- เส้น tracer แบบไล่สีรุ้ง (หลาย segment)
-local TracerSegs = {}
-for _ = 1, TRACER_SEGMENTS do
-	table.insert(TracerSegs, newLine(1.6))
+local function getOrCreatePointer(player: Player): PointerDrawings
+    local existing = State.PointerCache[player]
+    if existing then return existing end
+    
+    local line = Drawing.new("Line")
+    line.Thickness = 1.5
+    line.Color = State.PointerColor
+    line.Visible = false
+    
+    local label = Drawing.new("Text")
+    label.Size = 12
+    label.Center = false
+    label.Outline = true
+    label.Color = State.PointerColor
+    label.Font = 2
+    label.Visible = false
+    
+    local entry: PointerDrawings = { Line = line, Label = label }
+    State.PointerCache[player] = entry
+    return entry
 end
 
--- วงแหวนหมุนรอบจุดเล็ง
-local RingDashes = {}
-for _ = 1, RING_DASHES do
-	table.insert(RingDashes, newLine(2))
+local function removePointerForPlayer(player: Player)
+    local entry = State.PointerCache[player]
+    if not entry then return end
+    pcall(function()
+        entry.Line:Remove()
+        entry.Label:Remove()
+    end)
+    State.PointerCache[player] = nil
 end
 
--- วงเล็บ 4 มุมรอบตัวเป้า (8 เส้น)
-local Brackets = {}
-for _ = 1, 8 do
-	table.insert(Brackets, newLine(2))
+local function clearAllPointers()
+    for player in pairs(State.PointerCache) do removePointerForPlayer(player) end
 end
 
-local TargetDot = trackDrawing(Draw.new("Circle"))
-TargetDot.Thickness = 1
-TargetDot.NumSides = 20
-TargetDot.Radius = 3
-TargetDot.Filled = true
-TargetDot.Visible = false
-
-local TagBg = trackDrawing(Draw.new("Square"))
-TagBg.Filled = true
-TagBg.Color = Color3.fromRGB(12, 12, 18)
-TagBg.Transparency = 0.65
-TagBg.Visible = false
-pcall(function() TagBg.ZIndex = 1 end)
-
-local TagText = trackDrawing(Draw.new("Text"))
-TagText.Size = 13
-TagText.Center = true
-TagText.Outline = true
-TagText.Font = 2
-TagText.Visible = false
-pcall(function() TagText.ZIndex = 2 end)
-
-local TagHpBg = newLine(4)
-TagHpBg.Color = Color3.fromRGB(10, 10, 10)
-local TagHpBar = newLine(2.5)
-
--- ตัวช่วย smoothing กรอบ reticle
-local retPlayer: Player? = nil
-local retCX, retCY, retW, retH = 0, 0, 60, 100
-
-local function hideLockVisuals()
-	for _, l in ipairs(TracerSegs) do l.Visible = false end
-	for _, l in ipairs(RingDashes) do l.Visible = false end
-	for _, l in ipairs(Brackets) do l.Visible = false end
-	TargetDot.Visible = false
-	TagBg.Visible = false
-	TagText.Visible = false
-	TagHpBg.Visible = false
-	TagHpBar.Visible = false
-	retPlayer = nil
-end
-
-local function hideAimbotVisuals()
-	FovCircle.Visible = false
-	hideLockVisuals()
+local function hslToRgb(h: number, s: number, l: number): Color3
+    local function hue2rgb(p, q, t)
+        if t < 0 then t = t + 1 end
+        if t > 1 then t = t - 1 end
+        if t < 1/6 then return p + (q - p) * 6 * t end
+        if t < 1/2 then return q end
+        if t < 2/3 then return p + (q - p) * (2/3 - t) * 6 end
+        return p
+    end
+    if s == 0 then return Color3.new(l, l, l) end
+    local q = l < 0.5 and l * (1 + s) or l + s - l * s
+    local p = 2 * l - q
+    return Color3.new(hue2rgb(p, q, h + 1/3), hue2rgb(p, q, h), hue2rgb(p, q, h - 1/3))
 end
 
 local function getAimCenter(): Vector2
-	local isMobile = UserInputService.TouchEnabled and not UserInputService.KeyboardEnabled
-	if isMobile then
-		local vp = Camera.ViewportSize
-		return Vector2.new(vp.X * 0.5, vp.Y * 0.5)
-	end
-	return UserInputService:GetMouseLocation()
+    local vp = Camera.ViewportSize
+    return Vector2.new(vp.X * 0.5, vp.Y * 0.5)
 end
 
-local function getTracerOrigin(aimCenter: Vector2): Vector2
-	local myRoot = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart") :: BasePart?
-	if myRoot then
-		local rootScreen, onScreen = Camera:WorldToViewportPoint(myRoot.Position)
-		if onScreen and rootScreen.Z > 0 then
-			return Vector2.new(rootScreen.X, rootScreen.Y)
-		end
-	end
-	return aimCenter
+-- [UPDATED] ฟังก์ชันหาเป้าหมายใกล้สุดเพียงคนเดียว (ไม่คืนค่ากลุ่มคน)
+local function getClosestTarget(center: Vector2)
+    local bestPlayer, bestPart, bestScreen = nil, nil, nil
+    local shortestDist = State.AimbotFovEnabled and State.AimbotFovRadius or math.huge
+    local myRoot = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart") :: BasePart?
+
+    for _, player in ipairs(Players:GetPlayers()) do
+        if player == LocalPlayer or not isEnemyPlayer(player, State.AimbotTeamCheck) then continue end
+        local character = player.Character
+        local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+        if not character or not humanoid or not MapHooks.IsTargetValid(player, character, humanoid) then continue end
+        
+        local targetPart = getBodyPart(character, State.AimbotPart)
+        if targetPart then
+            if myRoot and (targetPart.Position - myRoot.Position).Magnitude > State.AimbotMaxDistance then continue end
+            local sp, onScreen = Camera:WorldToViewportPoint(targetPart.Position)
+            if onScreen and sp.Z > 0 then
+                local pt2D = Vector2.new(sp.X, sp.Y)
+                local mag = (pt2D - center).Magnitude
+                if not State.AimbotFovEnabled or mag <= State.AimbotFovRadius then
+                    if mag < shortestDist then
+                        shortestDist = mag
+                        bestPlayer = player
+                        bestPart = targetPart
+                        bestScreen = pt2D
+                    end
+                end
+            end
+        end
+    end
+    return bestPlayer, bestPart, bestScreen
 end
 
--- รัศมี FOV ปรับตามความละเอียดจอและ FieldOfView ของกล้อง
-local function getFovRadiusPx(): number
-	local vp = Camera.ViewportSize
-	local fov = math.clamp(Camera.FieldOfView, 1, 120)
-	local scale = (vp.Y / 1080) * (math.tan(math.rad(35)) / math.tan(math.rad(fov * 0.5)))
-	return State.AimbotFovRadius * scale
-end
+local function updateAimbotAndPointers()
+    if State.Unloaded then
+        FovCircle.Visible = false
+        clearAllPointers()
+        return
+    end
 
--- ---- Wall check ----
-local rayParams = RaycastParams.new()
-rayParams.FilterType = Enum.RaycastFilterType.Exclude
-rayParams.IgnoreWater = true
+    local center = getAimCenter()
+    local isHoldingAim = UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton2) or (State.AimbotMobileAuto and UserInputService.TouchEnabled)
+    local isHardLocked = State.AimbotEnabled and isHoldingAim
 
-local function buildIgnoreList(): { Instance }
-	local list = {}
-	for _, p in ipairs(Players:GetPlayers()) do
-		if p.Character then
-			table.insert(list, p.Character)
-		end
-	end
-	return list
-end
+    -- อัปเดต FOV Circle
+    if State.AimbotFovEnabled then
+        FovCircle.Position = center
+        FovCircle.Radius = State.AimbotFovRadius
+        if State.FovRainbow then
+            local hue = (os.clock() * State.FovRainbowSpeed) % 1
+            FovCircle.Color = hslToRgb(hue, 1, 0.6)
+        else
+            FovCircle.Color = State.AimbotFovColor
+        end
+        FovCircle.Visible = true
+    else
+        FovCircle.Visible = false
+    end
 
-local function isLineClear(targetPos: Vector3, ignore: { Instance }): boolean
-	local origin = Camera.CFrame.Position
-	local dir = targetPos - origin
-	local list = table.clone(ignore)
-	for _ = 1, 4 do
-		rayParams.FilterDescendantsInstances = list
-		local result = workspace:Raycast(origin, dir, rayParams)
-		if not result then
-			return true
-		end
-		local hit = result.Instance
-		-- ข้ามของโปร่งใส / ไม่ชน (เช่น trigger, หญ้า)
-		if hit.Transparency >= 0.9 or not hit.CanCollide then
-			table.insert(list, hit)
-		else
-			return false
-		end
-	end
-	return false
-end
+    if not isHardLocked and not State.PointerEnabled then return end
 
--- คืน (part, จุดบนจอ, ระยะจากจุดเล็ง) หรือ nil ถ้าไม่ผ่านเงื่อนไข
-local function getTargetInfo(player: Player, center: Vector2, limit: number, ignore: { Instance })
-	if player == LocalPlayer or isAimWhitelisted(player) or not isEnemyPlayer(player, State.AimbotTeamCheck) then
-		return nil
-	end
+    -- [UPDATED] หาเป้าแค่คนเดียว (คนที่ใกล้สุด)
+    local targetPlayer, targetPart, targetScreen = getClosestTarget(center)
+    
+    -- ============================================================
+    -- ระบบ Pointer Line (แสดงแค่เป้าเดียวเสมอ)
+    -- ============================================================
+    if State.PointerEnabled and targetPlayer and targetScreen then
+        local entry = getOrCreatePointer(targetPlayer)
+        entry.Line.From = center
+        entry.Line.To = targetScreen
+        entry.Line.Color = State.PointerColor
+        entry.Line.Visible = true
+        
+        entry.Label.Text = targetPlayer.DisplayName
+        entry.Label.Position = Vector2.new(targetScreen.X + 5, targetScreen.Y - 5)
+        entry.Label.Color = State.PointerColor
+        entry.Label.Visible = true
+    end
+    
+    -- ซ่อนเส้นของคนอื่นที่เคยวาดไว้
+    for p, entry in pairs(State.PointerCache) do
+        if p ~= targetPlayer then
+            entry.Line.Visible = false
+            entry.Label.Visible = false
+        end
+    end
 
-	local character = player.Character
-	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
-	if not character or not humanoid or not MapHooks.IsTargetValid(player, character, humanoid) then
-		return nil
-	end
-
-	local part = getBodyPart(character, State.AimbotPart)
-	if not part then
-		return nil
-	end
-
-	local screenPos, onScreen = Camera:WorldToViewportPoint(part.Position)
-	if not onScreen or screenPos.Z <= 0 then
-		return nil
-	end
-
-	local pt2D = Vector2.new(screenPos.X, screenPos.Y)
-	local mag = (pt2D - center).Magnitude
-	if mag > limit then
-		return nil
-	end
-
-	-- raycast ทีหลังสุด (แพงสุด) และทำเฉพาะตัวที่มีโอกาสชนะ
-	if State.AimbotWallCheck and not isLineClear(part.Position, ignore) then
-		return nil
-	end
-
-	return part, pt2D, mag
-end
-
-local function findClosestAimTarget(center: Vector2, radiusPx: number, ignore: { Instance })
-	local bestPlayer: Player? = nil
-	local bestPart: BasePart? = nil
-	local bestScreen: Vector2? = nil
-	local shortest = radiusPx
-
-	for _, player in ipairs(Players:GetPlayers()) do
-		local part, pt, mag = getTargetInfo(player, center, shortest, ignore)
-		if part then
-			shortest = mag
-			bestPlayer = player
-			bestPart = part
-			bestScreen = pt
-		end
-	end
-
-	return bestPlayer, bestPart, bestScreen
-end
-
--- ---- Rainbow reticle ----
-local function drawReticle(player: Player, targetScreen: Vector2, center: Vector2, hardLocked: boolean)
-	local t = os.clock()
-	local speed = State.RainbowSpeed
-	local character = player.Character
-	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
-	local root = character and character:FindFirstChild("HumanoidRootPart") :: BasePart?
-
-	-- กรอบรอบตัวเป้า
-	local cx, cy, bw, bh = targetScreen.X, targetScreen.Y, 60, 100
-	if root then
-		local top = Camera:WorldToViewportPoint(root.Position + Vector3.new(0, 3, 0))
-		local bot = Camera:WorldToViewportPoint(root.Position - Vector3.new(0, 3.2, 0))
-		if top.Z > 0 and bot.Z > 0 then
-			bh = math.max(math.abs(bot.Y - top.Y), 30)
-			bw = bh * 0.6
-			cx = (top.X + bot.X) * 0.5
-			cy = (top.Y + bot.Y) * 0.5
-		end
-	end
-
-	if retPlayer ~= player then
-		retPlayer = player
-		retCX, retCY, retW, retH = cx, cy, bw, bh
-	else
-		local a = 0.3
-		retCX += (cx - retCX) * a
-		retCY += (cy - retCY) * a
-		retW += (bw - retW) * a
-		retH += (bh - retH) * a
-	end
-
-	-- วงเล็บ 4 มุม (หดแน่นขึ้นเมื่อล็อก / เต้นเบาๆ เมื่อแค่เล็ง)
-	local pad = hardLocked and 2 or (6 + math.sin(t * 5) * 2)
-	local hw, hh = retW * 0.5 + pad, retH * 0.5 + pad
-	local L, R, T, B = retCX - hw, retCX + hw, retCY - hh, retCY + hh
-	local len = math.clamp(math.min(hw, hh) * 0.45, 8, 22)
-
-	local segs = {
-		{ Vector2.new(L, T), Vector2.new(L + len, T) },
-		{ Vector2.new(L, T), Vector2.new(L, T + len) },
-		{ Vector2.new(R, T), Vector2.new(R - len, T) },
-		{ Vector2.new(R, T), Vector2.new(R, T + len) },
-		{ Vector2.new(L, B), Vector2.new(L + len, B) },
-		{ Vector2.new(L, B), Vector2.new(L, B - len) },
-		{ Vector2.new(R, B), Vector2.new(R - len, B) },
-		{ Vector2.new(R, B), Vector2.new(R, B - len) },
-	}
-	for i, seg in ipairs(segs) do
-		local line = Brackets[i]
-		line.From = seg[1]
-		line.To = seg[2]
-		line.Color = getSmoothRainbowColor(math.ceil(i / 2) * 0.25)
-		line.Thickness = hardLocked and 2.6 or 2
-		line.Visible = true
-	end
-
-	-- วงแหวนเส้นประหมุนรอบจุดเล็ง
-	local spin = t * (hardLocked and 5 or 2)
-	local radius = (hardLocked and 11 or 15) + math.sin(t * 6) * 1.5
-	local step = (math.pi * 2) / RING_DASHES
-	for i, dash in ipairs(RingDashes) do
-		local a0 = spin + (i - 1) * step
-		local a1 = a0 + step * 0.55
-		dash.From = Vector2.new(targetScreen.X + math.cos(a0) * radius, targetScreen.Y + math.sin(a0) * radius)
-		dash.To = Vector2.new(targetScreen.X + math.cos(a1) * radius, targetScreen.Y + math.sin(a1) * radius)
-		dash.Color = getSmoothRainbowColor(i / RING_DASHES)
-		dash.Visible = true
-	end
-
-	TargetDot.Position = targetScreen
-	TargetDot.Radius = hardLocked and 3.5 or 2.5
-	TargetDot.Color = hardLocked and State.AimbotLockColor or getSmoothRainbowColor(0)
-	TargetDot.Visible = true
-
-	-- tracer ไล่สีรุ้ง จางที่ต้นทาง เข้มที่ปลาย
-	if State.AimbotTracer then
-		local from = getTracerOrigin(center)
-		for i, seg in ipairs(TracerSegs) do
-			local a = (i - 1) / TRACER_SEGMENTS
-			local b = i / TRACER_SEGMENTS
-			seg.From = from:Lerp(targetScreen, a)
-			seg.To = from:Lerp(targetScreen, b)
-			seg.Color = getSmoothRainbowColor(b * 0.6)
-			seg.Transparency = 0.2 + 0.8 * b
-			seg.Thickness = hardLocked and 2.2 or 1.4
-			seg.Visible = true
-		end
-	else
-		for _, seg in ipairs(TracerSegs) do
-			seg.Visible = false
-		end
-	end
-
-	-- ป้ายชื่อแบบ pill + แถบเลือด (วางใต้กรอบ ไม่ทับชื่อ ESP)
-	local hp = humanoid and math.floor(humanoid.Health) or 0
-	local hpRatio = humanoid and math.clamp(humanoid.Health / math.max(humanoid.MaxHealth, 1), 0, 1) or 0
-	local dist = root and math.floor((Camera.CFrame.Position - root.Position).Magnitude) or 0
-
-	TagText.Text = string.format("%s  |  %s  |  %dm  |  %dHP", hardLocked and "LOCKED" or "TARGET", player.DisplayName, dist, hp)
-	local ty = B + 20
-	TagText.Position = Vector2.new(retCX, ty)
-	TagText.Color = getSmoothRainbowColor(0.5)
-	TagText.Visible = true
-
-	local tb = TagText.TextBounds
-	local tw = (tb and tb.X > 0) and tb.X or (#TagText.Text * 7)
-	local th = (tb and tb.Y > 0) and tb.Y or 14
-	TagBg.Position = Vector2.new(retCX - tw * 0.5 - 6, ty - 2)
-	TagBg.Size = Vector2.new(tw + 12, th + 4)
-	TagBg.Visible = true
-
-	local barY = ty + th + 5
-	local barL = retCX - tw * 0.5 - 6
-	local barW = tw + 12
-	TagHpBg.From = Vector2.new(barL, barY)
-	TagHpBg.To = Vector2.new(barL + barW, barY)
-	TagHpBg.Visible = true
-	TagHpBar.From = Vector2.new(barL, barY)
-	TagHpBar.To = Vector2.new(barL + barW * hpRatio, barY)
-	TagHpBar.Color = Color3.fromRGB(math.floor(255 * (1 - hpRatio)), math.floor(255 * hpRatio), 60)
-	TagHpBar.Visible = hpRatio > 0
-end
-
-local function updateAimbot(dt: number)
-	if State.Unloaded or not Camera then
-		hideAimbotVisuals()
-		return
-	end
-
-	local aimOn = State.AimbotEnabled
-	local fovOn = State.AimbotFovEnabled
-
-	-- ไม่มีอะไรเปิดอยู่ ไม่ต้องคำนวณอะไรเลย
-	if not aimOn and not fovOn then
-		hideAimbotVisuals()
-		State.LockedPlayer = nil
-		return
-	end
-
-	local center = getAimCenter()
-	local isHoldingAim = UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton2) or State.AimbotMobileAuto
-	local hardLocked = aimOn and isHoldingAim
-	if not hardLocked then
-		State.LockedPlayer = nil
-	end
-
-	local rainbow = getSmoothRainbowColor(0)
-	local fovColor = State.AimbotRainbowFov and rainbow or State.AimbotFovColor
-	if hardLocked and not State.AimbotRainbowFov then
-		fovColor = State.AimbotLockColor
-	end
-
-	local radiusPx = fovOn and getFovRadiusPx() or math.huge
-	if fovOn then
-		FovCircle.Position = center
-		FovCircle.Radius = radiusPx
-		FovCircle.Color = fovColor
-		FovCircle.Visible = true
-	else
-		FovCircle.Visible = false
-	end
-
-	local ignore = State.AimbotWallCheck and buildIgnoreList() or {}
-
-	local lockedPlayer: Player? = nil
-	local targetPart: BasePart? = nil
-	local targetScreen: Vector2? = nil
-
-	-- Sticky: ถือเป้าเดิมไว้จนกว่าจะตาย/พ้นขอบ/มีกำแพงบัง
-	if hardLocked and State.AimbotSticky and State.LockedPlayer then
-		local stickyLimit = (radiusPx == math.huge) and math.huge or radiusPx * 1.35
-		local part, pt = getTargetInfo(State.LockedPlayer, center, stickyLimit, ignore)
-		if part then
-			lockedPlayer, targetPart, targetScreen = State.LockedPlayer, part, pt
-		else
-			State.LockedPlayer = nil
-		end
-	end
-
-	if not lockedPlayer then
-		lockedPlayer, targetPart, targetScreen = findClosestAimTarget(center, radiusPx, ignore)
-		if hardLocked and lockedPlayer then
-			State.LockedPlayer = lockedPlayer
-		end
-	end
-
-	local showOverlay = State.AimbotShowTarget
-	if showOverlay and lockedPlayer and targetScreen then
-		drawReticle(lockedPlayer, targetScreen, center, hardLocked)
-	else
-		hideLockVisuals()
-	end
-
-	if not hardLocked or not targetPart then
-		return
-	end
-
-	-- smoothing ผูกกับ delta time: FPS ต่างกันก็เล็งความเร็วเท่ากัน
-	local camPos = Camera.CFrame.Position
-	local goalCFrame = CFrame.lookAt(camPos, targetPart.Position)
-	local base = 1 / math.max(State.AimbotSmooth, 1)
-	local alpha = 1
-	if base < 1 then
-		alpha = 1 - (1 - base) ^ (math.clamp(dt, 0, 0.1) * 60)
-	end
-	Camera.CFrame = Camera.CFrame:Lerp(goalCFrame, math.clamp(alpha, 0.01, 1))
+    -- ============================================================
+    -- Aimbot ทำงาน (Camera Lock)
+    -- ============================================================
+    if not isHardLocked or not targetPart then return end
+    
+    -- ตรวจ FOV อีกครั้งก่อน Lerp
+    local sp = Camera:WorldToViewportPoint(targetPart.Position)
+    if sp.Z > 0 then
+        if (Vector2.new(sp.X, sp.Y) - center).Magnitude > State.AimbotFovRadius then return end
+    else return end
+    
+    local camPos = Camera.CFrame.Position
+    local upVec = Camera.CFrame.UpVector
+    if math.abs((targetPart.Position - camPos).Unit.Y) > 0.999 then
+        upVec = Vector3.new(0, 0, 1)
+    end
+    
+    local goalCFrame = CFrame.lookAt(camPos, targetPart.Position, upVec)
+    local alpha = math.clamp(1 / math.max(State.AimbotSmooth, 1), 0.05, 1)
+    Camera.CFrame = Camera.CFrame:Lerp(goalCFrame, alpha)
 end
 
 -- ============================================================================
--- [5] HITBOX EXPANDER
+-- [5] MOVEMENT / SERVER
 -- ============================================================================
-local function restorePartProps(inst: Instance, orig: OriginalPartData)
-	if inst:IsA("BasePart") and inst.Parent then
-		inst.Size = orig.Size
-		inst.Transparency = orig.Transparency
-		inst.Color = orig.Color
-		inst.Material = orig.Material
-		inst.CanCollide = orig.CanCollide
-	end
-end
-
-local function restoreAllHitboxes()
-	for inst, orig in pairs(State.HitboxCache) do
-		restorePartProps(inst, orig)
-	end
-	table.clear(State.HitboxCache)
-end
-
-local function updateHitboxes()
-	if not State.HitboxEnabled then
-		if next(State.HitboxCache) ~= nil then
-			restoreAllHitboxes()
-		end
-		return
-	end
-
-	local activeParts: { [Instance]: boolean } = {}
-
-	for _, player in ipairs(Players:GetPlayers()) do
-		if player == LocalPlayer or not isEnemyPlayer(player, State.HitboxTeamCheck) then
-			continue
-		end
-
-		local character = player.Character
-		local humanoid = character and character:FindFirstChildOfClass("Humanoid")
-		if not character or not humanoid or not MapHooks.IsTargetValid(player, character, humanoid) then
-			continue
-		end
-
-		local targetPart = getBodyPart(character, State.HitboxPart)
-		if targetPart then
-			activeParts[targetPart] = true
-			if not State.HitboxCache[targetPart] then
-				State.HitboxCache[targetPart] = {
-					Size = targetPart.Size,
-					Transparency = targetPart.Transparency,
-					Color = targetPart.Color,
-					Material = targetPart.Material,
-					CanCollide = targetPart.CanCollide,
-				}
-			end
-
-			targetPart.Size = Vector3.new(State.HitboxSize, State.HitboxSize, State.HitboxSize)
-			targetPart.Transparency = State.HitboxTransparency
-			targetPart.Color = State.HitboxColor
-			targetPart.Material = Enum.Material.Neon
-			targetPart.CanCollide = State.HitboxCanCollide
-		end
-	end
-
-	for inst, orig in pairs(State.HitboxCache) do
-		if not activeParts[inst] then
-			restorePartProps(inst, orig)
-			State.HitboxCache[inst] = nil
-		end
-	end
-end
-
--- ============================================================================
--- [6] MOVEMENT, SERVER & RESET FUNCTIONS
--- ============================================================================
-local function notify(title: string, content: string)
-	pcall(function()
-		Fluent:Notify({ Title = title, Content = content, Duration = 4 })
-	end)
-end
-
--- เก็บค่าเดิมของ Humanoid เพื่อคืนค่าตอนปิดฟีเจอร์
-local OriginalStats = setmetatable({}, { __mode = "k" })
-
 local function applyCharacterStats()
-	local character = LocalPlayer.Character
-	if not character then
-		return
-	end
-	local humanoid = character:FindFirstChildOfClass("Humanoid")
-	if not humanoid then
-		return
-	end
-
-	local orig = OriginalStats[humanoid]
-	if not orig then
-		orig = {
-			WalkSpeed = humanoid.WalkSpeed,
-			JumpPower = humanoid.JumpPower,
-			UseJumpPower = humanoid.UseJumpPower,
-			WalkApplied = false,
-			JumpApplied = false,
-		}
-		OriginalStats[humanoid] = orig
-	end
-
-	if State.WalkSpeedEnabled then
-		if humanoid.WalkSpeed ~= State.WalkSpeed then
-			humanoid.WalkSpeed = State.WalkSpeed
-		end
-		orig.WalkApplied = true
-	elseif orig.WalkApplied then
-		humanoid.WalkSpeed = orig.WalkSpeed
-		orig.WalkApplied = false
-	end
-
-	if State.JumpPowerEnabled then
-		humanoid.UseJumpPower = true
-		if humanoid.JumpPower ~= State.JumpPower then
-			humanoid.JumpPower = State.JumpPower
-		end
-		orig.JumpApplied = true
-	elseif orig.JumpApplied then
-		humanoid.UseJumpPower = orig.UseJumpPower
-		humanoid.JumpPower = orig.JumpPower
-		orig.JumpApplied = false
-	end
-end
-
--- NoClip: จำว่าเราปิดชนของ part ไหนไว้ แล้วคืนให้ตอนปิด
-local NoClipTouched = setmetatable({}, { __mode = "k" })
-
-local function updateNoClip()
-	if State.NoClip then
-		local character = LocalPlayer.Character
-		if character then
-			for _, part in ipairs(character:GetDescendants()) do
-				if part:IsA("BasePart") and part.CanCollide then
-					part.CanCollide = false
-					NoClipTouched[part] = true
-				end
-			end
-		end
-	elseif next(NoClipTouched) ~= nil then
-		for part in pairs(NoClipTouched) do
-			if part.Parent then
-				part.CanCollide = true
-			end
-		end
-		table.clear(NoClipTouched)
-	end
+    local character = LocalPlayer.Character
+    if not character then return end
+    local humanoid = character:FindFirstChildOfClass("Humanoid")
+    if not humanoid then return end
+    humanoid.WalkSpeed = State.WalkSpeedEnabled and State.WalkSpeed or DefaultConfig.WalkSpeed
+    if State.JumpPowerEnabled then
+        if humanoid.UseJumpPower then humanoid.JumpPower = State.JumpPower
+        else humanoid.JumpHeight = (State.JumpPower^2)/(2*workspace.Gravity) end
+    else
+        if humanoid.UseJumpPower then humanoid.JumpPower = DefaultConfig.JumpPower
+        else humanoid.JumpHeight = (DefaultConfig.JumpPower^2)/(2*workspace.Gravity) end
+    end
 end
 
 local function rejoinServer()
-	if #Players:GetPlayers() <= 1 then
-		-- อยู่คนเดียว: Teleport ไปที่เกมเดิมโดยตรง (เซิร์ฟใหม่)
-		TeleportService:Teleport(game.PlaceId, LocalPlayer)
-	else
-		TeleportService:TeleportToPlaceInstance(game.PlaceId, game.JobId, LocalPlayer)
-	end
+    if game.PlaceId == 0 then LocalPlayer:Kick("\nCannot rejoin unpublished place") return end
+    if #Players:GetPlayers() <= 1 then
+        local ok = pcall(function() TeleportService:TeleportAsync(game.PlaceId, { LocalPlayer }) end)
+        if not ok then LocalPlayer:Kick("\nRejoining...") end
+    else
+        pcall(function() TeleportService:TeleportToPlaceInstance(game.PlaceId, game.JobId, LocalPlayer) end)
+    end
 end
 
-local hopBusy = false
 local function serverHop()
-	if hopBusy then
-		return
-	end
-	hopBusy = true
-
-	local candidates: { string } = {}
-	local cursor: string? = nil
-
-	for _ = 1, 4 do -- ดึงสูงสุด 4 หน้า
-		local url = string.format(
-			"https://games.roblox.com/v1/games/%d/servers/Public?sortOrder=Asc&excludeFullGames=true&limit=100",
-			game.PlaceId
-		)
-		if cursor then
-			url ..= "&cursor=" .. cursor
-		end
-
-		local ok, raw = pcall(function()
-			return game:HttpGet(url)
-		end)
-		if not ok or not raw then
-			notify("Server Hop", "ดึงรายชื่อเซิร์ฟเวอร์ไม่สำเร็จ")
-			break
-		end
-
-		local decodedOk, data = pcall(function()
-			return HttpService:JSONDecode(raw)
-		end)
-		if not decodedOk or type(data) ~= "table" then
-			notify("Server Hop", "อ่านข้อมูลเซิร์ฟเวอร์ไม่ได้")
-			break
-		end
-		if data.errors then
-			notify("Server Hop", "Roblox API จำกัดการเรียก (rate limit) ลองใหม่อีกสักครู่")
-			break
-		end
-		if type(data.data) ~= "table" then
-			break
-		end
-
-		for _, server in ipairs(data.data) do
-			if
-				type(server) == "table"
-				and server.id ~= game.JobId
-				and type(server.playing) == "number"
-				and type(server.maxPlayers) == "number"
-				and server.playing < server.maxPlayers - 1 -- เหลือที่ว่างอย่างน้อย 2 ที่
-			then
-				table.insert(candidates, tostring(server.id))
-			end
-		end
-
-		cursor = data.nextPageCursor
-		if not cursor or #candidates >= 50 then
-			break
-		end
-		task.wait(0.3)
-	end
-
-	if #candidates > 0 then
-		notify("Server Hop", "กำลังย้ายเซิร์ฟเวอร์...")
-		local chosenId = candidates[math.random(1, #candidates)]
-		TeleportService:TeleportToPlaceInstance(game.PlaceId, chosenId, LocalPlayer)
-	else
-		notify("Server Hop", "ไม่พบเซิร์ฟเวอร์ที่เข้าได้")
-	end
-
-	task.delay(3, function()
-		hopBusy = false
-	end)
+    local url = string.format("https://games.roblox.com/v1/games/%d/servers/Public?sortOrder=Asc&limit=100", game.PlaceId)
+    local ok, raw = pcall(function() return game:HttpGet(url) end)
+    if not ok or not raw then return end
+    local decodedOk, data = pcall(function() return HttpService:JSONDecode(raw) end)
+    if not decodedOk or type(data) ~= "table" or type(data.data) ~= "table" then return end
+    local candidates = {}
+    for _, server in ipairs(data.data) do
+        if type(server) == "table" and server.id ~= game.JobId and server.playing < server.maxPlayers then
+            table.insert(candidates, tostring(server.id))
+        end
+    end
+    if #candidates == 0 then rejoinServer() return end
+    local rng = Random.new()
+    pcall(function() TeleportService:TeleportToPlaceInstance(game.PlaceId, candidates[rng:NextInteger(1, #candidates)], LocalPlayer) end)
 end
 
 -- ============================================================================
--- [7] RUNTIME LOOPS
+-- [6] RUNTIME LOOPS
 -- ============================================================================
-pcall(function()
-	RunService:UnbindFromRenderStep(AIM_BIND)
-end)
-
 trackConnection(RunService.Stepped:Connect(function()
-	if State.Unloaded then
-		return
-	end
-	updateNoClip()
-	if State.WalkSpeedEnabled or State.JumpPowerEnabled then
-		applyCharacterStats() -- กันเกมรีเซ็ตค่ากลับ
-	end
-	updateHitboxes()
+    if State.Unloaded then return end
+    if State.NoClip then
+        local character = LocalPlayer.Character
+        if character then
+            for _, part in ipairs(character:GetDescendants()) do
+                if part:IsA("BasePart") and part.CanCollide then part.CanCollide = false end
+            end
+        end
+    end
 end))
 
 trackConnection(RunService.RenderStepped:Connect(function()
-	if State.Unloaded then
-		return
-	end
-	if not Camera then
-		Camera = workspace.CurrentCamera
-	end
-	updateEsp()
+    if State.Unloaded then return end
+    if not Camera then Camera = Workspace.CurrentCamera end
+    if not Camera then return end
+    updateAimbotAndPointers()
 end))
 
--- aimbot ทำงานหลังสคริปต์กล้องของเกม (Camera priority + 1) ไม่กระตุกแย่งกัน
-RunService:BindToRenderStep(AIM_BIND, Enum.RenderPriority.Camera.Value + 1, function(dt: number)
-	Camera = workspace.CurrentCamera
-	updateAimbot(dt)
-end)
+trackConnection(RunService.Heartbeat:Connect(function()
+    if State.Unloaded then return end
+    if not Camera then Camera = Workspace.CurrentCamera end
+    if not Camera then return end
+    updateEsp()
+end))
 
 trackConnection(Players.PlayerRemoving:Connect(function(player: Player)
-	removeEspForPlayer(player)
-	if State.LockedPlayer == player then
-		State.LockedPlayer = nil
-	end
+    removeEspForPlayer(player)
+    removePointerForPlayer(player)
+    if State.IgnoredPlayers[player.Name] then State.IgnoredPlayers[player.Name] = nil end
 end))
 
 trackConnection(LocalPlayer.CharacterAdded:Connect(function()
-	if State.Unloaded then
-		return
-	end
-	task.wait(0.25)
-	applyCharacterStats()
+    if State.Unloaded then return end
+    task.wait(0.25)
+    applyCharacterStats()
 end))
 
--- ============================================================================
--- [8] FLUENT INTERFACE (PC & MOBILE)
--- ============================================================================
--- มือถือ: ย่อหน้าต่างตามขนาดจอ ไม่ให้ล้นจอ / PC: ขนาดเดิม
-local viewport = (Camera and Camera.ViewportSize) or Vector2.new(1280, 720)
-local winSize = IS_MOBILE
-	and UDim2.fromOffset(math.floor(math.min(520, viewport.X * 0.8)), math.floor(math.min(340, viewport.Y * 0.85)))
-	or UDim2.fromOffset(600, 460)
+local humanoidGuardConn: RBXScriptConnection?
+local function attachHumanoidGuard()
+    if humanoidGuardConn then humanoidGuardConn:Disconnect() end
+    local char = LocalPlayer.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    if not hum then return end
+    humanoidGuardConn = hum:GetPropertyChangedSignal("WalkSpeed"):Connect(function()
+        if State.Unloaded then return end
+        local expected = State.WalkSpeedEnabled and State.WalkSpeed or DefaultConfig.WalkSpeed
+        if hum.WalkSpeed ~= expected then hum.WalkSpeed = expected end
+    end)
+end
+trackConnection(LocalPlayer.CharacterAdded:Connect(attachHumanoidGuard))
+task.spawn(attachHumanoidGuard)
 
-local Window = Fluent:CreateWindow({
-	Title = "PhoomDev | Hub",
-	SubTitle = "phm.dev • PC & Mobile",
-	TabWidth = IS_MOBILE and 120 or 160,
-	Size = winSize,
-	Acrylic = false, -- เบลอพื้นหลังตรวจจับได้ และกินเครื่องบนมือถือ
-	Theme = "Dark",
-	MinimizeKey = Enum.KeyCode.RightShift,
+-- ============================================================================
+-- [7] WINDUI INTERFACE
+-- ============================================================================
+local WindUI = loadstring(game:HttpGet("https://github.com/Footagesus/WindUI/releases/latest/download/main.lua"))()
+
+local Window = WindUI:CreateWindow({
+    Title = "PhoomDev | Hub",
+    Icon = "sparkles",
+    Author = "phm.dev • PC & Mobile",
+    Folder = "PhoomDevHub",
+    Size = UDim2.fromOffset(600, 440),
+    ToggleKey = Enum.KeyCode.RightShift,
+    Transparent = true,
+    Theme = "Dark",
+    SideBarWidth = 180,
+    User = { Enabled = true, Anonymous = false },
 })
 
+local uiVisible = true
 local function toggleMainUi()
-	if State.Unloaded then
-		return
-	end
-	pcall(function()
-		Window:Minimize()
-	end)
+    if State.Unloaded then return end
+    uiVisible = not uiVisible
+    pcall(function()
+        if Window.SetVisible then Window:SetVisible(uiVisible)
+        elseif Window.Toggle then Window:Toggle() end
+    end)
 end
 
--- ปุ่มลอยเปิด/ปิด UI (สำหรับมือถือที่ไม่มีคีย์บอร์ด)
 local QuickToggleGui = Instance.new("ScreenGui")
 QuickToggleGui.Name = "PhoomDev_QuickToggle"
 QuickToggleGui.ResetOnSpawn = false
 QuickToggleGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
-pcall(function()
-	QuickToggleGui.Parent = game:GetService("CoreGui")
-end)
-if not QuickToggleGui.Parent then
-	QuickToggleGui.Parent = LocalPlayer:WaitForChild("PlayerGui")
-end
+pcall(function() QuickToggleGui.Parent = game:GetService("CoreGui") end)
+if not QuickToggleGui.Parent then QuickToggleGui.Parent = LocalPlayer:WaitForChild("PlayerGui") end
 
 local QuickToggleBtn = Instance.new("TextButton")
-QuickToggleBtn.Name = "ToggleButton"
--- มือถือ: ปุ่มใหญ่ขึ้นให้นิ้วกดง่าย
-QuickToggleBtn.Size = IS_MOBILE and UDim2.fromOffset(120, 40) or UDim2.fromOffset(105, 32)
-QuickToggleBtn.Position = IS_MOBILE and UDim2.new(0, 14, 1, -56) or UDim2.new(0, 14, 1, -48)
+QuickToggleBtn.Size = UDim2.fromOffset(105, 32)
+QuickToggleBtn.Position = UDim2.new(0, 14, 1, -48)
 QuickToggleBtn.BackgroundColor3 = Color3.fromRGB(22, 24, 30)
 QuickToggleBtn.BackgroundTransparency = 0.15
 QuickToggleBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
 QuickToggleBtn.Text = "PhoomDev UI"
 QuickToggleBtn.Font = Enum.Font.GothamBold
-QuickToggleBtn.TextSize = IS_MOBILE and 14 or 12
-QuickToggleBtn.AutoButtonColor = true
+QuickToggleBtn.TextSize = 12
+QuickToggleBtn.Active = true
+QuickToggleBtn.AutoButtonColor = false
 QuickToggleBtn.Parent = QuickToggleGui
-
 local btnCorner = Instance.new("UICorner")
 btnCorner.CornerRadius = UDim.new(0, 8)
 btnCorner.Parent = QuickToggleBtn
-
 local btnStroke = Instance.new("UIStroke")
-btnStroke.Color = Color3.fromRGB(96, 205, 255)
+btnStroke.Color = Color3.fromRGB(59, 130, 246)
 btnStroke.Thickness = 1
 btnStroke.Parent = QuickToggleBtn
 
-do
-	local dragging = false
-	local moved = false
-	local dragStart = Vector2.zero
-	local startPos = QuickToggleBtn.Position
+local dragging, dragStart, startPos = false, nil, nil
+QuickToggleBtn.InputBegan:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+        dragging = true
+        dragStart = input.Position
+        startPos = QuickToggleBtn.Position
+    end
+end)
+QuickToggleBtn.InputEnded:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+        dragging = false
+    end
+end)
+trackConnection(UserInputService.InputChanged:Connect(function(input)
+    if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+        local delta = input.Position - dragStart
+        QuickToggleBtn.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
+    end
+end))
+trackConnection(QuickToggleBtn.MouseButton1Click:Connect(toggleMainUi))
 
-	trackConnection(QuickToggleBtn.InputBegan:Connect(function(input: InputObject)
-		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
-			dragging = true
-			moved = false
-			dragStart = Vector2.new(input.Position.X, input.Position.Y)
-			startPos = QuickToggleBtn.Position
-			input.Changed:Connect(function()
-				if input.UserInputState == Enum.UserInputState.End then
-					dragging = false
-					if not moved then
-						toggleMainUi()
-					end
-				end
-			end)
-		end
-	end))
-
-	trackConnection(UserInputService.InputChanged:Connect(function(input: InputObject)
-		if not dragging then
-			return
-		end
-		if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
-			local delta = Vector2.new(input.Position.X, input.Position.Y) - dragStart
-			if delta.Magnitude > 6 then
-				moved = true
-			end
-			if moved then
-				QuickToggleBtn.Position = UDim2.new(
-					startPos.X.Scale, startPos.X.Offset + delta.X,
-					startPos.Y.Scale, startPos.Y.Offset + delta.Y
-				)
-			end
-		end
-	end))
+local UiElements: { { elem: any, kind: string, default: any } } = {}
+local function registerElement(elem: any, kind: string?, default: any?)
+    if elem and type(elem.Set) == "function" then
+        table.insert(UiElements, { elem = elem, kind = kind or "boolean", default = default })
+    end
+    return elem
 end
 
--- ---- Reset / Unload ----
--- ทุก element ที่ลงทะเบียนไว้จะถูกรีเซ็ตหน้า UI ให้ตรงกับ State
--- Kind: "value" = SetValue, "color" = SetValueRGB, "multi" = SetValue({})
-local Resettable: { { Elem: any, Default: any, Kind: string } } = {}
-
-local function addReset(elem: any, default: any, kind: string)
-	if elem then
-		table.insert(Resettable, { Elem = elem, Default = default, Kind = kind })
-	end
-	return elem
+local function resetUiElements()
+    for _, info in ipairs(UiElements) do
+        pcall(function()
+            if info.kind == "boolean" then info.elem:Set(info.default == true)
+            elseif info.default ~= nil then info.elem:Set(info.default) end
+        end)
+    end
 end
 
-local function forceResetAllToDefault(skipUi: boolean?)
-	for key, value in pairs(DefaultConfig) do
-		State[key] = value
-	end
-	State.LockedPlayer = nil
-	table.clear(State.AimbotWhitelist)
+local function forceResetAllToDefault()
+    State.WalkSpeed = DefaultConfig.WalkSpeed
+    State.WalkSpeedEnabled = DefaultConfig.WalkSpeedEnabled
+    State.JumpPower = DefaultConfig.JumpPower
+    State.JumpPowerEnabled = DefaultConfig.JumpPowerEnabled
+    State.NoClip = DefaultConfig.NoClip
+    State.EspBox = DefaultConfig.EspBox
+    State.EspName = DefaultConfig.EspName
+    State.EspHealth = DefaultConfig.EspHealth
+    State.EspDistance = DefaultConfig.EspDistance
+    State.EspSkeleton = DefaultConfig.EspSkeleton
+    State.EspChams = DefaultConfig.EspChams
+    State.EspTeamCheck = DefaultConfig.EspTeamCheck
+    State.BoxColor = DefaultConfig.BoxColor
+    State.SkeletonColor = DefaultConfig.SkeletonColor
+    State.ChamsColor = DefaultConfig.ChamsColor
+    State.ChamsTransparency = DefaultConfig.ChamsTransparency
+    State.AimbotEnabled = DefaultConfig.AimbotEnabled
+    State.AimbotMobileAuto = DefaultConfig.AimbotMobileAuto
+    State.AimbotPart = DefaultConfig.AimbotPart
+    State.AimbotSmooth = DefaultConfig.AimbotSmooth
+    State.AimbotFovEnabled = DefaultConfig.AimbotFovEnabled
+    State.AimbotFovRadius = DefaultConfig.AimbotFovRadius
+    State.AimbotFovColor = DefaultConfig.AimbotFovColor
+    State.AimbotTeamCheck = DefaultConfig.AimbotTeamCheck
+    State.AimbotMaxDistance = DefaultConfig.AimbotMaxDistance
+    State.FovRainbow = DefaultConfig.FovRainbow
+    State.FovRainbowSpeed = DefaultConfig.FovRainbowSpeed
+    State.PointerEnabled = DefaultConfig.PointerEnabled
+    State.PointerColor = DefaultConfig.PointerColor
+    State.IgnoredPlayers = {}
 
-	hideAimbotVisuals()
-	clearAllEsp()
-	restoreAllHitboxes()
-	updateNoClip()
-	applyCharacterStats()
+    FovCircle.Visible = false
+    clearAllEsp()
+    clearAllPointers()
 
-	if skipUi then
-		return
-	end
-
-	for _, r in ipairs(Resettable) do
-		pcall(function()
-			if r.Kind == "color" then
-				r.Elem:SetValueRGB(r.Default)
-			elseif r.Kind == "multi" then
-				r.Elem:SetValue({})
-			else
-				r.Elem:SetValue(r.Default)
-			end
-		end)
-	end
+    local humanoid = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
+    if humanoid then
+        humanoid.WalkSpeed = DefaultConfig.WalkSpeed
+        if humanoid.UseJumpPower then humanoid.JumpPower = DefaultConfig.JumpPower
+        else humanoid.JumpHeight = (DefaultConfig.JumpPower^2)/(2*workspace.Gravity) end
+    end
+    resetUiElements()
 end
 
 local function unloadEverything()
-	if State.Unloaded then
-		return
-	end
-	State.Unloaded = true
-
-	pcall(function()
-		RunService:UnbindFromRenderStep(AIM_BIND)
-	end)
-
-	forceResetAllToDefault(true)
-
-	pcall(function()
-		for _, obj in ipairs(AimDrawings) do
-			obj:Remove()
-		end
-		table.clear(AimDrawings)
-	end)
-	pcall(function()
-		QuickToggleGui:Destroy()
-	end)
-	pcall(GuiDraw.DestroyAll)
-	clearConnections()
-
-	pcall(function()
-		Fluent:Destroy()
-	end)
-
-	if Env.PhoomDevUnload == unloadEverything then
-		Env.PhoomDevUnload = nil
-	end
+    if State.Unloaded then return end
+    State.Unloaded = true
+    forceResetAllToDefault()
+    pcall(function()
+        FovCircle:Remove()
+        QuickToggleGui:Destroy()
+    end)
+    clearConnections()
+    pcall(function()
+        if WindUI and WindUI.Destroy then WindUI:Destroy()
+        elseif Window and Window.Destroy then Window:Destroy() end
+    end)
 end
 
-Env.PhoomDevUnload = unloadEverything
+-- ============================================================================
+-- UI TABS
+-- ============================================================================
+local VisualTab = Window:Tab({ Title = "Visuals", Icon = "eye" })
+VisualTab:Section({ Title = "Player ESP" })
 
--- ---- UI helpers (ค่าเริ่มต้นดึงจาก DefaultConfig ที่เดียว) ----
--- Fluent ใช้ id เป็น key ใน Fluent.Options เลยใช้ชื่อ key ของ State เป็น id ไปเลย
-local function hookChanged(elem: any, fn: () -> ())
-	if elem and elem.OnChanged then
-		elem:OnChanged(fn)
-	end
+registerElement(VisualTab:Toggle({ Title = "2D Box (Limb Fitted)", Default = false, Callback = function(v) State.EspBox = v end }), "boolean", false)
+VisualTab:Colorpicker({ Title = "2D Box Color", Default = DefaultConfig.BoxColor, Callback = function(c) State.BoxColor = c end })
+registerElement(VisualTab:Toggle({ Title = "Skeleton ESP", Default = false, Callback = function(v) State.EspSkeleton = v end }), "boolean", false)
+VisualTab:Colorpicker({ Title = "Skeleton Color", Default = DefaultConfig.SkeletonColor, Callback = function(c) State.SkeletonColor = c end })
+registerElement(VisualTab:Toggle({ Title = "Player Name", Default = false, Callback = function(v) State.EspName = v end }), "boolean", false)
+registerElement(VisualTab:Toggle({ Title = "Health Bar", Default = false, Callback = function(v) State.EspHealth = v end }), "boolean", false)
+registerElement(VisualTab:Toggle({ Title = "Distance", Default = false, Callback = function(v) State.EspDistance = v end }), "boolean", false)
+registerElement(VisualTab:Toggle({ Title = "ESP Team Check", Default = false, Callback = function(v) State.EspTeamCheck = v end }), "boolean", false)
+
+VisualTab:Section({ Title = "ESP Target Filter" })
+local function updateVisualIgnoreList()
+    if not VisualTab.IgnoreDropdown then return end
+    local playerNames = {}
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p ~= LocalPlayer then table.insert(playerNames, p.Name) end
+    end
+    table.sort(playerNames)
+    VisualTab.IgnoreDropdown:Refresh(playerNames)
 end
 
--- Fluent ไม่มี Step แต่มี Rounding (จำนวนทศนิยม) แปลงจาก step ให้
-local function roundingFromStep(step: number): number
-	if step >= 1 then
-		return 0
-	end
-	local s = tostring(step)
-	local dot = string.find(s, ".", 1, true)
-	return dot and (#s - dot) or 0
+VisualTab.IgnoreDropdown = VisualTab:Dropdown({
+    Title = "เลือกคนที่ไม่แสดง ESP",
+    Values = {},
+    Value = {},
+    Multi = true,
+    Callback = function(selectedNames)
+        State.IgnoredPlayers = {}
+        if type(selectedNames) == "table" then
+            for _, name in ipairs(selectedNames) do State.IgnoredPlayers[name] = true end
+        elseif type(selectedNames) == "string" then State.IgnoredPlayers[selectedNames] = true end
+    end,
+})
+task.spawn(function()
+    updateVisualIgnoreList()
+    trackConnection(Players.PlayerAdded:Connect(function() task.wait(1) updateVisualIgnoreList() end))
+    trackConnection(Players.PlayerRemoving:Connect(function() task.wait(1) updateVisualIgnoreList() end))
+end)
+VisualTab:Button({ Title = "🔄 รีเฟรชรายชื่อผู้เล่น", Callback = function() updateVisualIgnoreList() end })
+
+VisualTab:Section({ Title = "Chams Settings" })
+registerElement(VisualTab:Toggle({ Title = "Chams", Default = false, Callback = function(v) State.EspChams = v end }), "boolean", false)
+VisualTab:Colorpicker({ Title = "Chams Color", Default = DefaultConfig.ChamsColor, Callback = function(c) State.ChamsColor = c end })
+VisualTab:Slider({ Title = "Chams Transparency", Step = 0.05, Value = { Min = 0, Max = 1, Default = DefaultConfig.ChamsTransparency }, Callback = function(v) State.ChamsTransparency = v end })
+
+-- ============================================================================
+-- AIMBOT TAB
+-- ============================================================================
+local AimbotTab = Window:Tab({ Title = "Aimbot", Icon = "crosshair" })
+AimbotTab:Section({ Title = "Aim Assist" })
+registerElement(AimbotTab:Toggle({ Title = "Enable Aimbot (Hold RMB)", Default = false, Callback = function(v) State.AimbotEnabled = v end }), "boolean", false)
+registerElement(AimbotTab:Toggle({ Title = "Mobile Auto-Lock Mode", Default = false, Callback = function(v) State.AimbotMobileAuto = v end }), "boolean", false)
+AimbotTab:Dropdown({
+    Title = "Aim Target Part",
+    Values = { "Head", "HumanoidRootPart", "Torso" },
+    Value = "Head",
+    Callback = function(opt)
+        if type(opt) == "string" then State.AimbotPart = opt
+        elseif type(opt) == "table" and opt[1] then State.AimbotPart = tostring(opt[1]) end
+    end
+})
+AimbotTab:Slider({ Title = "Smoothness", Desc = "1 = Instant | 20 = Smooth", Step = 1, Value = { Min = 1, Max = 20, Default = DefaultConfig.AimbotSmooth }, Callback = function(v) State.AimbotSmooth = v end })
+AimbotTab:Slider({ Title = "Max Aim Distance (studs)", Step = 25, Value = { Min = 100, Max = 2000, Default = DefaultConfig.AimbotMaxDistance }, Callback = function(v) State.AimbotMaxDistance = v end })
+registerElement(AimbotTab:Toggle({ Title = "Aimbot Team Check", Default = false, Callback = function(v) State.AimbotTeamCheck = v end }), "boolean", false)
+
+AimbotTab:Section({ Title = "Aimbot Target Filter" })
+local function updateAimbotIgnoreList()
+    if not AimbotTab.IgnoreDropdown then return end
+    local playerNames = {}
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p ~= LocalPlayer then table.insert(playerNames, p.Name) end
+    end
+    table.sort(playerNames)
+    AimbotTab.IgnoreDropdown:Refresh(playerNames)
 end
 
-local function addToggle(parent: any, title: string, desc: string?, key: string, extra: ((boolean) -> ())?)
-	local elem = parent:AddToggle(key, {
-		Title = title,
-		Description = desc,
-		Default = DefaultConfig[key],
-	})
-	hookChanged(elem, function()
-		local value = elem.Value == true
-		State[key] = value
-		if extra then
-			extra(value)
-		end
-	end)
-	return addReset(elem, DefaultConfig[key], "value")
-end
+AimbotTab.IgnoreDropdown = AimbotTab:Dropdown({
+    Title = "เลือกคนที่ไม่ล็อก (Ignore)",
+    Values = {},
+    Value = {},
+    Multi = true,
+    Callback = function(selectedNames)
+        State.IgnoredPlayers = {}
+        if type(selectedNames) == "table" then
+            for _, name in ipairs(selectedNames) do State.IgnoredPlayers[name] = true end
+        elseif type(selectedNames) == "string" then State.IgnoredPlayers[selectedNames] = true end
+    end,
+})
+task.spawn(function()
+    updateAimbotIgnoreList()
+    trackConnection(Players.PlayerAdded:Connect(function() task.wait(1) updateAimbotIgnoreList() end))
+    trackConnection(Players.PlayerRemoving:Connect(function() task.wait(1) updateAimbotIgnoreList() end))
+end)
+AimbotTab:Button({ Title = "🔄 รีเฟรชรายชื่อผู้เล่น", Callback = function() updateAimbotIgnoreList() end })
 
-local function addSlider(parent: any, title: string, desc: string?, key: string, min: number, max: number, step: number, extra: (() -> ())?)
-	local elem = parent:AddSlider(key, {
-		Title = title,
-		Description = desc,
-		Default = DefaultConfig[key],
-		Min = min,
-		Max = max,
-		Rounding = roundingFromStep(step),
-	})
-	hookChanged(elem, function()
-		local value = tonumber(elem.Value)
-		if value then
-			State[key] = value
-			if extra then
-				extra()
-			end
-		end
-	end)
-	return addReset(elem, DefaultConfig[key], "value")
-end
+-- ============================================================================
+-- FOV TAB
+-- ============================================================================
+local FovTab = Window:Tab({ Title = "FOV Circle", Icon = "circle-dot" })
+FovTab:Section({ Title = "FOV Circle (Pointer Settings)" })
 
-local function addColor(parent: any, title: string, key: string)
-	local elem = parent:AddColorpicker(key, {
-		Title = title,
-		Default = DefaultConfig[key],
-	})
-	hookChanged(elem, function()
-		if typeof(elem.Value) == "Color3" then
-			State[key] = elem.Value
-		end
-	end)
-	return addReset(elem, DefaultConfig[key], "color")
-end
+registerElement(FovTab:Toggle({ Title = "Show FOV Circle", Default = false, Callback = function(v) State.AimbotFovEnabled = v end }), "boolean", false)
 
-local function addDropdown(parent: any, title: string, key: string, values: { string })
-	local elem = parent:AddDropdown(key, {
-		Title = title,
-		Values = values,
-		Multi = false,
-		Default = table.find(values, DefaultConfig[key]) or 1,
-	})
-	hookChanged(elem, function()
-		if type(elem.Value) == "string" then
-			State[key] = elem.Value
-		end
-	end)
-	return addReset(elem, DefaultConfig[key], "value")
-end
+FovTab:Slider({ Title = "FOV Radius", Step = 5, Value = { Min = 30, Max = 500, Default = DefaultConfig.AimbotFovRadius }, Callback = function(v) State.AimbotFovRadius = v end })
 
-local Tabs = {
-	Visuals = Window:AddTab({ Title = "Visuals", Icon = "eye" }),
-	Aimbot = Window:AddTab({ Title = "Aimbot", Icon = "crosshair" }),
-	Hitbox = Window:AddTab({ Title = "Hitbox", Icon = "box" }),
-	Misc = Window:AddTab({ Title = "Player & Misc", Icon = "user" }),
-}
+registerElement(FovTab:Toggle({ Title = "🌈 Rainbow Color", Default = false, Callback = function(v) State.FovRainbow = v end }), "boolean", false)
 
--- TAB 1: VISUALS
-do
-	local esp = Tabs.Visuals:AddSection("Player ESP")
-	addToggle(esp, "2D Box (Limb Fitted)", "Accurate 2D box fitted to body limbs", "EspBox")
-	addColor(esp, "2D Box Color", "BoxColor")
-	addToggle(esp, "Skeleton ESP", "R15 & R6 bone lines", "EspSkeleton")
-	addColor(esp, "Skeleton Color", "SkeletonColor")
-	addToggle(esp, "Player Name", nil, "EspName")
-	addToggle(esp, "Health Bar", nil, "EspHealth")
-	addToggle(esp, "Distance", nil, "EspDistance")
-	addToggle(esp, "ESP Team Check", nil, "EspTeamCheck")
+FovTab:Slider({ Title = "Rainbow Speed", Step = 0.1, Value = { Min = 0.1, Max = 3, Default = DefaultConfig.FovRainbowSpeed }, Callback = function(v) State.FovRainbowSpeed = v end })
 
-	local chams = Tabs.Visuals:AddSection("Chams & Rainbow Effects")
-	addToggle(chams, "Chams", nil, "EspChams")
-	addToggle(chams, "Rainbow Chams", "Smooth cycling rainbow highlight around targets", "RainbowChams")
-	addColor(chams, "Chams Color", "ChamsColor")
-	addSlider(chams, "Chams Transparency", nil, "ChamsTransparency", 0, 1, 0.05)
-	addSlider(chams, "Rainbow Cycle Speed", "ใช้กับ ESP, FOV และ Target Reticle", "RainbowSpeed", 0.05, 2, 0.05)
-end
+FovTab:Colorpicker({ Title = "FOV Color (ถ้าปิด Rainbow)", Default = DefaultConfig.AimbotFovColor, Callback = function(c) State.AimbotFovColor = c end })
 
--- TAB 2: AIMBOT
-do
-	local assist = Tabs.Aimbot:AddSection("Aim Assist")
-	addToggle(assist, "Enable Aimbot (Hold RMB)", "Hold Right Mouse Button on PC", "AimbotEnabled")
-	addToggle(assist, "Mobile Auto-Lock Mode", "Lock target in FOV without holding RMB", "AimbotMobileAuto")
-	addToggle(assist, "Sticky Lock", "ถือเป้าเดิมไว้ ไม่สลับเป้าไปมา", "AimbotSticky")
-	addToggle(assist, "Wall Check", "ไม่ล็อกเป้าที่มีกำแพงบัง", "AimbotWallCheck")
-	addDropdown(assist, "Aim Target Part", "AimbotPart", { "Head", "HumanoidRootPart", "Torso" })
-	addSlider(assist, "Smoothness", "1 = Instant | 20 = Very Smooth", "AimbotSmooth", 1, 20, 1)
-	addToggle(assist, "Aimbot Team Check", "ไม่ล็อกคนทีมเดียวกัน (ใช้คู่กับ Whitelist ด้านล่างได้)", "AimbotTeamCheck")
+FovTab:Section({ Title = "Pointer Lines (เส้นชี้เป้า)" })
+registerElement(FovTab:Toggle({ Title = "Enable Pointer Lines", Default = true, Callback = function(v) State.PointerEnabled = v end }), "boolean", true)
+FovTab:Colorpicker({ Title = "Pointer Color", Default = DefaultConfig.PointerColor, Callback = function(c) 
+    State.PointerColor = c 
+    for _, entry in pairs(State.PointerCache) do
+        entry.Line.Color = c
+        entry.Label.Color = c
+    end
+end })
 
-	-- ---- Whitelist: เลือกคนในเซิร์ฟที่ไม่ต้องล็อก ----
-	local whitelist = Tabs.Aimbot:AddSection("Whitelist (ไม่ล็อกคนที่เลือก)")
+-- ============================================================================
+-- MISC TAB
+-- ============================================================================
+local MiscTab = Window:Tab({ Title = "Player & Misc", Icon = "user" })
+MiscTab:Section({ Title = "Movement" })
+registerElement(MiscTab:Toggle({ Title = "Custom WalkSpeed", Default = false, Callback = function(v) State.WalkSpeedEnabled = v; applyCharacterStats() end }), "boolean", false)
+MiscTab:Slider({ Title = "WalkSpeed", Step = 1, Value = { Min = 16, Max = 150, Default = DefaultConfig.WalkSpeed }, Callback = function(v) State.WalkSpeed = v; applyCharacterStats() end })
+registerElement(MiscTab:Toggle({ Title = "Custom JumpPower", Default = false, Callback = function(v) State.JumpPowerEnabled = v; applyCharacterStats() end }), "boolean", false)
+MiscTab:Slider({ Title = "JumpPower", Step = 1, Value = { Min = 50, Max = 250, Default = DefaultConfig.JumpPower }, Callback = function(v) State.JumpPower = v; applyCharacterStats() end })
+registerElement(MiscTab:Toggle({ Title = "NoClip", Default = false, Callback = function(v) State.NoClip = v end }), "boolean", false)
 
-	local LabelToUserId: { [string]: number } = {}
-
-	local function playerLabel(p: Player): string
-		if p.DisplayName ~= p.Name then
-			return string.format("%s (@%s)", p.DisplayName, p.Name)
-		end
-		return p.Name
-	end
-
-	local function buildPlayerLabels(): { string }
-		table.clear(LabelToUserId)
-		local labels = {}
-		for _, p in ipairs(Players:GetPlayers()) do
-			if p ~= LocalPlayer then
-				local label = playerLabel(p)
-				LabelToUserId[label] = p.UserId
-				table.insert(labels, label)
-			end
-		end
-		table.sort(labels, function(a, b)
-			return string.lower(a) < string.lower(b)
-		end)
-		return labels
-	end
-
-	local WhitelistDropdown = whitelist:AddDropdown("AimbotWhitelist", {
-		Title = "Ignore Players",
-		Description = "เลือกคนในเซิร์ฟที่ไม่ให้ Aimbot ล็อก (เลือกได้หลายคน)",
-		Values = buildPlayerLabels(),
-		Multi = true,
-		Default = {},
-	})
-	addReset(WhitelistDropdown, {}, "multi")
-
-	-- อัปเดตเฉพาะคนที่อยู่ในเซิร์ฟตอนนี้ คนที่ออกไปแล้วยังคงอยู่ใน whitelist
-	-- (ถ้ากลับเข้ามาเซิร์ฟเดิมก็จะไม่โดนล็อก) ล้างทั้งหมดได้ด้วยปุ่ม Clear
-	hookChanged(WhitelistDropdown, function()
-		for _, id in pairs(LabelToUserId) do
-			State.AimbotWhitelist[id] = nil
-		end
-		local selected = WhitelistDropdown.Value
-		if type(selected) == "table" then
-			for label, isOn in pairs(selected) do
-				local id = LabelToUserId[label]
-				if isOn and id then
-					State.AimbotWhitelist[id] = true
-				end
-			end
-		end
-		local locked = State.LockedPlayer
-		if locked and State.AimbotWhitelist[locked.UserId] then
-			State.LockedPlayer = nil
-		end
-	end)
-
-	local function refreshWhitelistDropdown()
-		if State.Unloaded then
-			return
-		end
-		local labels = buildPlayerLabels()
-		local selected = {}
-		for label, id in pairs(LabelToUserId) do
-			if State.AimbotWhitelist[id] then
-				selected[label] = true
-			end
-		end
-		pcall(function()
-			WhitelistDropdown:SetValues(labels)
-			WhitelistDropdown:SetValue(selected)
-		end)
-	end
-
-	-- รีเฟรชอัตโนมัติเมื่อมีคนเข้า/ออก (รวบหลาย event ไว้ครั้งเดียว)
-	local refreshQueued = false
-	local function queueWhitelistRefresh()
-		if refreshQueued or State.Unloaded then
-			return
-		end
-		refreshQueued = true
-		task.delay(1, function()
-			refreshQueued = false
-			refreshWhitelistDropdown()
-		end)
-	end
-	trackConnection(Players.PlayerAdded:Connect(queueWhitelistRefresh))
-	trackConnection(Players.PlayerRemoving:Connect(queueWhitelistRefresh))
-
-	whitelist:AddButton({
-		Title = "Refresh Player List",
-		Description = "ดึงรายชื่อคนในเซิร์ฟใหม่ (ปกติรีเฟรชเองอัตโนมัติ)",
-		Callback = refreshWhitelistDropdown,
-	})
-
-	whitelist:AddButton({
-		Title = "Clear Whitelist",
-		Description = "ล้างรายชื่อทั้งหมด รวมคนที่ออกจากเซิร์ฟไปแล้ว",
-		Callback = function()
-			table.clear(State.AimbotWhitelist)
-			pcall(function()
-				WhitelistDropdown:SetValue({})
-			end)
-			notify("Whitelist", "ล้างรายชื่อแล้ว")
-		end,
-	})
-
-	local reticle = Tabs.Aimbot:AddSection("Rainbow Target Reticle")
-	addToggle(reticle, "Show Target Reticle", "วงเล็บ 4 มุม + วงแหวนหมุน + ป้ายชื่อ/เลือด", "AimbotShowTarget")
-	addToggle(reticle, "Rainbow Tracer", "เส้นไล่สีรุ้งจากตัวเราไปเป้า", "AimbotTracer")
-
-	local fov = Tabs.Aimbot:AddSection("FOV Circle")
-	addToggle(fov, "Show FOV Circle", nil, "AimbotFovEnabled")
-	addToggle(fov, "Rainbow FOV", "Smooth rainbow color transition on FOV ring", "AimbotRainbowFov")
-	addSlider(fov, "FOV Radius", "ปรับตามความละเอียดจอและ FOV กล้องอัตโนมัติ", "AimbotFovRadius", 30, 500, 5)
-	addColor(fov, "FOV Circle Color", "AimbotFovColor")
-	addColor(fov, "Lock Dot Color", "AimbotLockColor")
-end
-
--- TAB 3: HITBOX
-do
-	local hb = Tabs.Hitbox:AddSection("Hitbox Expander")
-	addToggle(hb, "Enable Hitbox", nil, "HitboxEnabled", function(value)
-		if not value then
-			restoreAllHitboxes()
-		end
-	end)
-	addDropdown(hb, "Target Part", "HitboxPart", { "HumanoidRootPart", "Head", "Torso" })
-	addSlider(hb, "Hitbox Size", nil, "HitboxSize", 2, 30, 0.5)
-	addSlider(hb, "Hitbox Transparency", nil, "HitboxTransparency", 0, 1, 0.05)
-	addColor(hb, "Hitbox Color", "HitboxColor")
-	addToggle(hb, "CanCollide", nil, "HitboxCanCollide")
-	addToggle(hb, "Team Check", nil, "HitboxTeamCheck")
-end
-
--- TAB 4: PLAYER & MISC
-do
-	local move = Tabs.Misc:AddSection("Movement")
-	addToggle(move, "Custom WalkSpeed", nil, "WalkSpeedEnabled", function()
-		applyCharacterStats()
-	end)
-	addSlider(move, "WalkSpeed", nil, "WalkSpeed", 16, 150, 1, applyCharacterStats)
-	addToggle(move, "Custom JumpPower", nil, "JumpPowerEnabled", function()
-		applyCharacterStats()
-	end)
-	addSlider(move, "JumpPower", nil, "JumpPower", 50, 250, 1, applyCharacterStats)
-	addToggle(move, "NoClip", nil, "NoClip")
-
-	local ctrl = Tabs.Misc:AddSection("UI & Server Controls")
-	ctrl:AddButton({
-		Title = "Rejoin Server",
-		Callback = function()
-			rejoinServer()
-		end,
-	})
-	ctrl:AddButton({
-		Title = "Server Hop",
-		Callback = function()
-			task.spawn(serverHop)
-		end,
-	})
-	ctrl:AddButton({
-		Title = "Reset All Features",
-		Description = "Force reset all values to default & turn off everything",
-		Callback = function()
-			forceResetAllToDefault(false)
-		end,
-	})
-	ctrl:AddButton({
-		Title = "Unload UI & Script",
-		Description = "Clean everything and close UI completely",
-		Callback = function()
-			Window:Dialog({
-				Title = "Unload Script?",
-				Content = "ปิดทุกฟีเจอร์และลบ UI ทั้งหมด",
-				Buttons = {
-					{ Title = "Unload", Callback = unloadEverything },
-					{ Title = "Cancel" },
-				},
-			})
-		end,
-	})
-end
-
--- TAB 5: SETTINGS (SaveManager / InterfaceManager ถ้าโหลดได้)
-if SaveManager and InterfaceManager then
-	local SettingsTab = Window:AddTab({ Title = "Settings", Icon = "settings" })
-	pcall(function()
-		SaveManager:SetLibrary(Fluent)
-		InterfaceManager:SetLibrary(Fluent)
-		SaveManager:IgnoreThemeSettings()
-		-- รายชื่อคนเปลี่ยนทุกเซิร์ฟ ไม่ต้องเซฟลง config
-		SaveManager:SetIgnoreIndexes({ "AimbotWhitelist" })
-		-- ค่าเริ่มต้นของ InterfaceManager คือ LeftControl + Acrylic เปิด ให้ตรงกับหน้าต่างเรา
-		if type(InterfaceManager.Settings) == "table" then
-			InterfaceManager.Settings.MenuKeybind = "RightShift"
-			InterfaceManager.Settings.Acrylic = false
-		end
-		InterfaceManager:SetFolder("PhoomDevHub")
-		SaveManager:SetFolder("PhoomDevHub/" .. tostring(game.PlaceId))
-		InterfaceManager:BuildInterfaceSection(SettingsTab)
-		SaveManager:BuildConfigSection(SettingsTab)
-	end)
-end
-
-Window:SelectTab(1)
-notify("PhoomDev", "โหลดสคริปต์เรียบร้อย • RightShift / ปุ่มลอย = ซ่อน/แสดง UI\nโหมดวาด ESP: " .. (USE_GUI_DRAW and "GUI (มือถือ)" or "Drawing API"))
-
-if SaveManager then
-	pcall(function()
-		SaveManager:LoadAutoloadConfig()
-	end)
-end
+MiscTab:Section({ Title = "UI & Server Controls" })
+MiscTab:Button({ Title = "Rejoin Server", Callback = function() rejoinServer() end })
+MiscTab:Button({ Title = "Server Hop", Callback = function() serverHop() end })
+MiscTab:Button({ Title = "Reset All Features", Callback = function() forceResetAllToDefault() end })
+MiscTab:Button({ Title = "Unload UI & Script", Callback = function() unloadEverything() end })
