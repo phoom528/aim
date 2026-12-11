@@ -1,7 +1,6 @@
 --!nonstrict
--- PhoomDev | Hub v11.2 (WindUI) - PC + Mobile  [Optimized: ลดกระตุก/GC spike]
--- + Dual renderer (Drawing / GUI fallback)  + Save Config  + Optimized loops
--- + Wall Check, Aim Mode, ESP limits, bug fixes 1-13
+-- PhoomDev | Hub v11.3 (WindUI) - PC + Mobile [Optimized: ลดกระตุก/GC/UI/GPU]
+-- + Dual renderer (Drawing / GUI 4-edge fallback) + Save Config + Optimized loops
 
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
@@ -9,6 +8,7 @@ local TeleportService = game:GetService("TeleportService")
 local HttpService = game:GetService("HttpService")
 local UserInputService = game:GetService("UserInputService")
 local Workspace = game:GetService("Workspace")
+local Stats = game:GetService("Stats")
 
 local LocalPlayer = Players.LocalPlayer
 
@@ -59,14 +59,12 @@ do
     for _, b in ipairs(R6_BONES) do add(b[1]); add(b[2]) end
 end
 
--- [OPT] ชื่อ part แบบไม่มีช่องว่าง คำนวณครั้งเดียว (เดิม gsub ทุกครั้งที่ rebuild)
 local NOSPACE = {}
 for _, n in ipairs(PART_NAMES) do
     local s2 = (n:gsub("%s+", ""))
     if s2 ~= n then NOSPACE[n] = s2 end
 end
 
--- [OPT] สีคงที่ สร้างครั้งเดียว (เดิมสร้าง Color3 ใหม่ทุกเฟรม ทุกคน -> GC กระตุก)
 local COLOR_BLACK = Color3.new(0, 0, 0)
 local COLOR_WHITE = Color3.new(1, 1, 1)
 local COLOR_HPBG = Color3.fromRGB(15, 15, 15)
@@ -74,6 +72,18 @@ local COLOR_DIST = Color3.fromRGB(220, 220, 220)
 
 local floor = math.floor
 local sqrt = math.sqrt
+local abs = math.abs
+
+-- [OPT] Cache สตริงระยะทาง ลด GC จากการต่อ string ทุกเฟรม
+local DIST_CACHE = {}
+local function getDistStr(d)
+    local s = DIST_CACHE[d]
+    if not s then
+        s = "[" .. d .. "m]"
+        if d <= 5000 then DIST_CACHE[d] = s end
+    end
+    return s
+end
 
 local AIM_KEYS = { Head = "Head", HumanoidRootPart = "HumanoidRootPart", Torso = "__torso" }
 local ENUMS = {
@@ -83,10 +93,12 @@ local ENUMS = {
 }
 
 local SLOW_INTERVAL = 0.12      -- วินาที: งานหนัก (validate/sort/chams)
-local SKELETON_MAX_DIST = 350   -- skeleton วาดเฉพาะใกล้ (ลดภาระ)
+local SKELETON_MAX_DIST = 250   -- [OPT] skeleton วาดเฉพาะระยะใกล้
+local SKELETON_MAX_TARGETS = 8  -- [OPT] skeleton วาดสูงสุด N คนใกล้สุด
 local MAX_HIGHLIGHTS = 30       -- Roblox จำกัด Highlight ~31 ตัว
-local REBUILD_BUDGET = 3        -- [OPT] rebuild cache ได้สูงสุดกี่คนต่อ tick (กันทุกคน rebuild พร้อมกัน)
-local MAX_WALL_RAYS = 6         -- [OPT] raycast wall check สูงสุดต่อเฟรม
+local REBUILD_BUDGET = 2        -- rebuild cache สูงสุดต่อ tick
+local MAX_WALL_RAYS = 6         -- raycast wall check สูงสุดต่อเฟรม
+local POINTER_IDLE_INTERVAL = 0.08 -- [OPT] อัปเดตเป้า Pointer (~12.5 Hz) เมื่อไม่ได้กด Aimbot
 
 local DefaultConfig = {
     WalkSpeed = 16, WalkSpeedEnabled = false,
@@ -100,10 +112,10 @@ local DefaultConfig = {
     SkeletonColor = Color3.fromRGB(255, 255, 255),
     ChamsColor = Color3.fromRGB(255, 25, 25),
     ChamsTransparency = 0.40,
-    ChamsMaxTargets = IsMobile and 6 or 12, -- [OPT] Highlight กิน GPU มาก
+    ChamsMaxTargets = IsMobile and 4 or 6, -- [OPT] ลดโหลด GPU ป้องกันเครื่องร้อน/FPS ร่วงหลัง 5 นาที
     EspMaxDistance = 1000,
-    EspMaxTargets = IsMobile and 12 or 25,
-    EspMaxFps = IsMobile and 45 or 120, -- 120 = ไม่จำกัด
+    EspMaxTargets = IsMobile and 10 or 20,
+    EspMaxFps = IsMobile and 35 or 60,     -- [OPT] จำกัด ESP ที่ 60 Hz บน PC (120 = ไม่จำกัด)
 
     AimbotEnabled = false,
     AimMode = IsMobile and "Always" or "Hold RMB",
@@ -120,17 +132,17 @@ local DefaultConfig = {
 
     RenderMode = "Auto",
     DrawOffsetY = 0,
+    MonitorEnabled = false,
 }
 
 local State = {
     Unloaded = false,
-    EspIgnored = {},     -- [แก้ข้อ 5] แยกลิสต์ ESP / Aimbot
+    EspIgnored = {},
     AimbotIgnored = {},
     Connections = {},
 }
 for k, v in pairs(DefaultConfig) do State[k] = v end
 
--- [แก้ข้อ 11] ทุก connection ต้องผ่านตัวนี้ เพื่อ disconnect ตอน unload
 local function trackConnection(conn)
     State.Connections[#State.Connections + 1] = conn
     return conn
@@ -144,7 +156,7 @@ local function clearConnections()
 end
 
 -- ============================================================================
--- [3] UTILS (compat สำหรับ executor มือถือ/คอม)
+-- [3] UTILS
 -- ============================================================================
 local function notify(title, content)
     local ui = ENV.__PhoomDevWindUI
@@ -202,8 +214,7 @@ local function espAny()
 end
 
 -- ============================================================================
--- [4] RENDERER  (Drawing API  หรือ  GUI Frames สำรอง สำหรับมือถือ)
---     [แก้] ถ้า executor ไม่มี Drawing สคริปต์เดิมจะพังตั้งแต่ต้น -> ตอนนี้ fallback เป็น GUI
+-- [4] RENDERER (Drawing API หรือ GUI Frames ไร้ UIStroke สำหรับกล่อง ESP)
 -- ============================================================================
 local Render = { mode = "GUI" }
 local GuiRoot = nil
@@ -268,25 +279,48 @@ function GLine:Update(x1, y1, x2, y2, color, th)
     if not self.vis then self.vis = true; f.Visible = true end
 end
 
+-- [OPT] GBox ใช้ Frame ขอบ 4 ด้านแทน UIStroke (ลดภาระ UI re-rasterize ของ Roblox)
 local GBox = {}; GBox.__index = GBox
 function GBox.new()
     local f = Instance.new("Frame")
     f.BackgroundTransparency = 1
     f.BorderSizePixel = 0
     f.Visible = false
-    local st = Instance.new("UIStroke")
-    st.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
-    st.Parent = f
+    local function edge(ax, ay, px, py, sx, sy)
+        local e = Instance.new("Frame")
+        e.BorderSizePixel = 0
+        e.AnchorPoint = Vector2.new(ax, ay)
+        e.Position = UDim2.new(px, 0, py, 0)
+        e.Size = UDim2.new(sx, 0, sy, 0)
+        e.Parent = f
+        return e
+    end
+    local edges = {
+        edge(0, 0, 0, 0, 1, 0),
+        edge(0, 1, 0, 1, 1, 0),
+        edge(0, 0, 0, 0, 0, 1),
+        edge(1, 0, 1, 0, 0, 1),
+    }
     f.Parent = getGuiRoot()
-    return setmetatable({ f = f, st = st, vis = false }, GBox)
+    return setmetatable({ f = f, edges = edges, vis = false }, GBox)
 end
 function GBox:Update(x, y, w, h, color, th)
     local f = self.f
     x, y, w, h = floor(x + 0.5), floor(y + 0.5), floor(w + 0.5), floor(h + 0.5)
     if x ~= self.x or y ~= self.y then self.x, self.y = x, y; f.Position = UDim2.fromOffset(x, y) end
     if w ~= self.w or h ~= self.h then self.w, self.h = w, h; f.Size = UDim2.fromOffset(w, h) end
-    if self.col ~= color then self.col = color; self.st.Color = color end
-    if self.th ~= th then self.th = th; self.st.Thickness = th end
+    local edges = self.edges
+    if self.col ~= color then
+        self.col = color
+        for i = 1, 4 do edges[i].BackgroundColor3 = color end
+    end
+    if self.th ~= th then
+        self.th = th
+        edges[1].Size = UDim2.new(1, 0, 0, th)
+        edges[2].Size = UDim2.new(1, 0, 0, th)
+        edges[3].Size = UDim2.new(0, th, 1, 0)
+        edges[4].Size = UDim2.new(0, th, 1, 0)
+    end
     if not self.vis then self.vis = true; f.Visible = true end
 end
 
@@ -311,7 +345,10 @@ function GText:Update(text, x, y, color)
     local l = self.f
     if self.txt ~= text then self.txt = text; l.Text = text end
     x, y = floor(x + 0.5), floor(y + 0.5)
-    if x ~= self.x or y ~= self.y then self.x, self.y = x, y; l.Position = UDim2.fromOffset(x, y) end
+    if not self.x or abs(x - self.x) >= 2 or abs(y - self.y) >= 2 then
+        self.x, self.y = x, y
+        l.Position = UDim2.fromOffset(x, y)
+    end
     if self.col ~= color then self.col = color; l.TextColor3 = color end
     if not self.vis then self.vis = true; l.Visible = true end
 end
@@ -399,7 +436,10 @@ function DText:Update(text, x, y, color)
     local r = self.r
     if self.txt ~= text then self.txt = text; r.Text = text end
     x, y = floor(x + 0.5), floor(y + State.DrawOffsetY + 0.5)
-    if x ~= self.x or y ~= self.y then self.x, self.y = x, y; r.Position = Vector2.new(x, y) end
+    if not self.x or abs(x - self.x) >= 2 or abs(y - self.y) >= 2 then
+        self.x, self.y = x, y
+        r.Position = Vector2.new(x, y)
+    end
     if self.col ~= color then self.col = color; r.Color = color end
     if not self.vis then self.vis = true; r.Visible = true end
 end
@@ -480,7 +520,7 @@ local function resolveMode()
     local pref = State.RenderMode
     if pref == "Drawing" then return drawingOk and "Drawing" or "GUI" end
     if pref == "GUI" then return "GUI" end
-    return (drawingOk and not IsMobile) and "Drawing" or "GUI" -- Auto
+    return (drawingOk and not IsMobile) and "Drawing" or "GUI"
 end
 
 local function applyRenderMode(force)
@@ -492,15 +532,25 @@ local function applyRenderMode(force)
 end
 
 -- ============================================================================
--- [5] TRACKING  (cache ข้อมูลผู้เล่น -> ลดการค้นหา/คำนวณหนักทุกเฟรม)
+-- [5] TRACKING
 -- ============================================================================
-local Tracked = {}      -- [Player] = info
+local Tracked = {}
 local RayParams = RaycastParams.new()
 RayParams.FilterType = Enum.RaycastFilterType.Exclude
 RayParams.RespectCanCollide = true
 local lastMyChar = nil
 
+local function disableHighlight(info)
+    if info.hl and info.hl.Enabled then info.hl.Enabled = false end
+end
+
+local function destroyHighlight(info)
+    if info.hl then pcall(function() info.hl:Destroy() end); info.hl = nil end
+    info.hlCol, info.hlTr = nil, nil
+end
+
 local function buildInfo(info, char)
+    if info.char ~= char then destroyHighlight(info) end
     info.char = char
     info.root = char:FindFirstChild("HumanoidRootPart")
     info.hum = char:FindFirstChildOfClass("Humanoid")
@@ -515,16 +565,8 @@ local function buildInfo(info, char)
     info.head = parts.Head
     info.r15 = parts.UpperTorso ~= nil
     info.displayName = nil
-    -- [OPT] สุ่มเวลา rebuild 2.5-4.5 วิ เพื่อไม่ให้ทุกคน rebuild ในเฟรมเดียวกัน (สาเหตุกระตุกเป็นจังหวะ)
-    info.rebuildAt = os.clock() + 2.5 + math.random() * 2
-end
-
-local function disableHighlight(info)
-    if info.hl and info.hl.Enabled then info.hl.Enabled = false end
-end
-
-local function destroyHighlight(info)
-    if info.hl then pcall(function() info.hl:Destroy() end); info.hl = nil end
+    -- [OPT] ขยายรอบ fallback เป็น 15-20 วิ (rebuild ทันทีเมื่อตัวละครเปลี่ยนหรือ root หาย)
+    info.rebuildAt = os.clock() + 15 + math.random() * 5
 end
 
 local function ensureHighlight(info)
@@ -547,10 +589,31 @@ local function ensureHighlight(info)
 end
 
 local slowTickId = 0
+local wasNeeded = false
 local EspList = {}
 local function byDist(a, b) return a.dist < b.dist end
+
 local function slowTick()
+    local anyEsp = espAny()
+    local needAim = State.AimbotEnabled or State.PointerEnabled
+    local needed = anyEsp or needAim
+
+    -- [OPT] ถ้าไม่ได้เปิดระบบอะไรเลย ให้เคลียร์ครั้งเดียวแล้วข้ามทันที
+    if not needed then
+        if wasNeeded then
+            wasNeeded = false
+            for _, info in pairs(Tracked) do
+                info.aimOk = false
+                info.espOk = false
+                info.espRank = nil
+                destroyHighlight(info)
+            end
+        end
+        return
+    end
+    wasNeeded = true
     slowTickId = slowTickId + 1
+
     local cam = Workspace.CurrentCamera
     local myChar = LocalPlayer.Character
     if myChar ~= lastMyChar then
@@ -558,8 +621,6 @@ local function slowTick()
         RayParams.FilterDescendantsInstances = myChar and { myChar } or {}
     end
 
-    local anyEsp = espAny()
-    local needed = anyEsp or State.PointerEnabled or State.AimbotEnabled
     local origin = cam and cam.CFrame.Position or Vector3.new()
     local espList = EspList
     table.clear(espList)
@@ -572,21 +633,25 @@ local function slowTick()
             if not info then info = {}; Tracked[player] = info end
             info.aimOk = false
             info.espOk = false
+            info.espRank = nil
 
             local char = player.Character
-            if needed and char then
-                if info.char ~= char or not info.root or not info.root.Parent then
-                    buildInfo(info, char) -- ตัวละครใหม่/หาย: rebuild ทันที
+            if char then
+                if info.char ~= char or not info.root or not info.root.Parent or not info.hum or not info.hum.Parent then
+                    buildInfo(info, char)
                 elseif now > (info.rebuildAt or 0) and rebuilds < REBUILD_BUDGET then
                     rebuilds = rebuilds + 1
                     buildInfo(info, char)
                 end
+
                 local root, hum = info.root, info.hum
                 if root and hum and root.Parent and hum.Parent and MapHooks.IsTargetValid(player, char, hum) then
                     local dist = (root.Position - origin).Magnitude
                     info.dist = dist
-                    info.aimOk = dist <= State.AimbotMaxDistance
-                        and isEnemy(player, State.AimbotTeamCheck, State.AimbotIgnored)
+                    if needAim then
+                        info.aimOk = dist <= State.AimbotMaxDistance
+                            and isEnemy(player, State.AimbotTeamCheck, State.AimbotIgnored)
+                    end
                     if anyEsp and dist <= State.EspMaxDistance
                         and isEnemy(player, State.EspTeamCheck, State.EspIgnored) then
                         espList[#espList + 1] = info
@@ -596,13 +661,13 @@ local function slowTick()
         end
     end
 
-    -- เลือก N คนใกล้สุดสำหรับ ESP  (ลด lag มือถือ)
     table.sort(espList, byDist)
     local chamCount = 0
     local chamMax = math.min(State.ChamsMaxTargets, MAX_HIGHLIGHTS)
     for i, info in ipairs(espList) do
         if i <= State.EspMaxTargets then
             info.espOk = true
+            info.espRank = i
             if State.EspChams and chamCount < chamMax then
                 chamCount = chamCount + 1
                 info.chamTick = slowTickId
@@ -610,19 +675,25 @@ local function slowTick()
             end
         end
     end
+
     for _, info in pairs(Tracked) do
-        if info.chamTick ~= slowTickId then disableHighlight(info) end
+        if info.chamTick ~= slowTickId then
+            if State.EspChams then
+                disableHighlight(info)
+            else
+                destroyHighlight(info) -- [OPT] ปิด Chams แล้วลบทิ้งจริง คืน slot GPU
+            end
+        end
     end
 end
 
--- Wall check
 local function isVisible(camPos, part, char)
     local res = Workspace:Raycast(camPos, part.Position - camPos, RayParams)
     return res == nil or res.Instance:IsDescendantOf(char)
 end
 
 -- ============================================================================
--- [6] ESP DRAW (ทุกเฟรม แต่ใช้ cache + project น้อยจุด)
+-- [6] ESP DRAW
 -- ============================================================================
 local function drawSkeleton(e, info, cam)
     local sk = e.skel
@@ -643,11 +714,13 @@ local function drawSkeleton(e, info, cam)
             if pa and pb and pa.Parent and pb.Parent then
                 local va = proj[pair[1]]
                 if not va then va = cam:WorldToViewportPoint(pa.Position); proj[pair[1]] = va end
-                local vb = proj[pair[2]]
-                if not vb then vb = cam:WorldToViewportPoint(pb.Position); proj[pair[2]] = vb end
-                if va.Z > 0 and vb.Z > 0 then
-                    line:Update(va.X, va.Y, vb.X, vb.Y, color, 1.2) -- [แก้ข้อ 3] สีอัปเดตทุกเฟรม
-                    drawn = true
+                if va.Z > 0 then
+                    local vb = proj[pair[2]]
+                    if not vb then vb = cam:WorldToViewportPoint(pb.Position); proj[pair[2]] = vb end
+                    if vb.Z > 0 then
+                        line:Update(va.X, va.Y, vb.X, vb.Y, color, 1.2)
+                        drawn = true
+                    end
                 end
             end
         end
@@ -659,13 +732,15 @@ local function drawEntry(e, player, info, cam, vp, camPos)
     local root, hum, head = info.root, info.hum, info.head
     local rp = root.Position
 
-    -- [แก้ข้อ 7] box จาก 2 จุด (หัว/เท้า) ไม่ต้องใช้ 4 มุม x 17 ชิ้นส่วนอีก
+    -- [OPT] เช็กจุดบนก่อน ถ้าอยู่หลังกล้องไม่ต้องคำนวณจุดล่าง
     local topY = head and (head.Position.Y + head.Size.Y * 0.5 + 0.15) or (rp.Y + 2.6)
+    local t = cam:WorldToViewportPoint(Vector3.new(rp.X, topY, rp.Z))
+    if t.Z <= 0 then hideEntry(e); return end
+
     local hip = hum.HipHeight
     local botY = rp.Y - ((hip > 0.1) and (hip + root.Size.Y * 0.5) or 3)
-    local t = cam:WorldToViewportPoint(Vector3.new(rp.X, topY, rp.Z))
     local b = cam:WorldToViewportPoint(Vector3.new(rp.X, botY, rp.Z))
-    if t.Z <= 0 or b.Z <= 0 then hideEntry(e); return end
+    if b.Z <= 0 then hideEntry(e); return end
 
     local h = b.Y - t.Y
     if h < 3 then hideEntry(e); return end
@@ -685,7 +760,7 @@ local function drawEntry(e, player, info, cam, vp, camPos)
 
     if State.EspHealth then
         local r = math.clamp(hum.Health / math.max(hum.MaxHealth, 1), 0, 1)
-        local rq = floor(r * 50 + 0.5) -- สร้างสีใหม่เฉพาะตอนเลือดเปลี่ยน (ทีละ 2%)
+        local rq = floor(r * 50 + 0.5)
         if e.hpQ ~= rq then
             e.hpQ = rq
             e.hpCol = Color3.fromRGB(floor(255 * (1 - r)), floor(255 * r), 40)
@@ -707,13 +782,16 @@ local function drawEntry(e, player, info, cam, vp, camPos)
 
     if State.EspDistance then
         local d = floor((rp - camPos).Magnitude)
-        if e.lastD ~= d then e.lastD = d; e.distStr = "[" .. d .. "m]" end -- สร้าง string เฉพาะตอนระยะเปลี่ยน
+        if e.lastD ~= d then
+            e.lastD = d
+            e.distStr = getDistStr(d)
+        end
         e.dist:Update(e.distStr, cx, y + h + 2, COLOR_DIST)
     else
         e.dist:Hide()
     end
 
-    if State.EspSkeleton and (info.dist or 0) <= SKELETON_MAX_DIST then
+    if State.EspSkeleton and (info.espRank or 999) <= SKELETON_MAX_TARGETS and (info.dist or 0) <= SKELETON_MAX_DIST then
         drawSkeleton(e, info, cam)
     elseif e.skel then
         for _, l in ipairs(e.skel) do l:Hide() end
@@ -726,14 +804,12 @@ local function renderEsp(cam, dt)
         for _, e in pairs(EspObjs) do hideEntry(e) end
         return
     end
-    -- ESP FPS cap (มือถือประหยัดแรง)
     local cap = State.EspMaxFps
     if cap < 120 then
         espClock = espClock + dt
         local interval = 1 / cap
         if espClock < interval then return end
-        espClock = espClock - interval
-        if espClock > interval then espClock = 0 end
+        espClock = espClock % interval
     end
 
     local vp = cam.ViewportSize
@@ -756,9 +832,8 @@ end
 local CandPool, CandList = {}, {}
 local function candLess(a, b) return a.mag < b.mag end
 local LockedPlayer = nil
+local PtrCachePlayer, PtrCachePart, PtrNextTick = nil, nil, 0
 
--- [OPT] เลือกเป้า: หา candidate ใน FOV ก่อน -> raycast เฉพาะตัวใกล้กลางจอ (ไม่เกิน MAX_WALL_RAYS)
--- + sticky target: ถ้ายังกดเล็งอยู่และเป้าเดิมยังใช้ได้ จะไม่สลับเป้าไปมา (สาเหตุกล้องกระชาก)
 local function pickTarget(cam, cx, cy, prefer)
     local aimKey = AIM_KEYS[State.AimbotPart] or "Head"
     local fov = State.AimbotFovEnabled and State.AimbotFovRadius or math.huge
@@ -814,40 +889,72 @@ local function isAimActive()
     return UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton2)
 end
 
+local function hideAllVisuals()
+    for _, e in pairs(EspObjs) do hideEntry(e) end
+    if FovObj then FovObj:Hide() end
+    if PtrLine then PtrLine:Hide() end
+    if PtrLabel then PtrLabel:Hide() end
+    for _, info in pairs(Tracked) do disableHighlight(info) end
+end
+
+local visualsWereActive = false
 local function onRender(dt)
     if State.Unloaded then return end
+    local anyVisual = espAny() or State.AimbotFovEnabled or State.PointerEnabled
+    local aimEnabled = State.AimbotEnabled
+    if not anyVisual and not aimEnabled then
+        if visualsWereActive then
+            visualsWereActive = false
+            LockedPlayer, PtrCachePlayer, PtrCachePart = nil, nil, nil
+            hideAllVisuals()
+        end
+        return
+    end
+    visualsWereActive = true
+
     local cam = Workspace.CurrentCamera
     if not cam or not FovObj then return end
 
     local vp = cam.ViewportSize
     local cx, cy = vp.X * 0.5, vp.Y * 0.5
 
-    -- เลือกเป้าหมาย (คนเดียว ใกล้สุด)
     local aimActive = isAimActive()
     local tPlayer, tPart
-    if aimActive or State.PointerEnabled then
-        tPlayer, tPart = pickTarget(cam, cx, cy, aimActive and LockedPlayer or nil)
+    if aimActive then
+        tPlayer, tPart = pickTarget(cam, cx, cy, LockedPlayer)
+        LockedPlayer = tPlayer
+        PtrCachePlayer, PtrCachePart = tPlayer, tPart
+    else
+        LockedPlayer = nil
+        if State.PointerEnabled then
+            -- [OPT] เมื่อไม่ได้กด Aimbot อัปเดตเป้า Pointer ตามช่วงเวลา ลดการ raycast ทุกเฟรม
+            local now = os.clock()
+            local cInfo = PtrCachePlayer and Tracked[PtrCachePlayer]
+            if now >= PtrNextTick or not cInfo or not cInfo.aimOk or not PtrCachePart or not PtrCachePart.Parent then
+                PtrNextTick = now + POINTER_IDLE_INTERVAL
+                PtrCachePlayer, PtrCachePart = pickTarget(cam, cx, cy, nil)
+            end
+            tPlayer, tPart = PtrCachePlayer, PtrCachePart
+        else
+            PtrCachePlayer, PtrCachePart = nil, nil
+        end
     end
-    LockedPlayer = aimActive and tPlayer or nil
 
-    -- Aimbot (ทำก่อนวาด เพื่อให้ ESP/Pointer ตรงกับกล้องล่าสุด)
     if aimActive and tPart then
-        -- [แก้ข้อ 1] ไม่เช็ก FOV ซ้ำ: pickTarget จัดการตาม AimbotFovEnabled แล้ว
         local camCF = cam.CFrame
         local camPos = camCF.Position
         local tp = tPart.Position
         local look = tp - camPos
         if look.Magnitude > 0.1 then
             local up = camCF.UpVector
-            if math.abs(look.Unit.Y) > 0.999 then up = Vector3.new(0, 0, 1) end
+            if abs(look.Unit.Y) > 0.999 then up = Vector3.new(0, 0, 1) end
             local goal = CFrame.lookAt(camPos, tp, up)
             local base = math.clamp(1 / math.max(State.AimbotSmooth, 1), 0.05, 1)
-            local alpha = 1 - (1 - base) ^ (dt * 60) -- ไม่ขึ้นกับ FPS
+            local alpha = 1 - (1 - base) ^ (dt * 60)
             cam.CFrame = camCF:Lerp(goal, math.clamp(alpha, 0, 1))
         end
     end
 
-    -- FOV circle
     if State.AimbotFovEnabled then
         local color = State.AimbotFovColor
         if State.FovRainbow then
@@ -858,7 +965,6 @@ local function onRender(dt)
         FovObj:Hide()
     end
 
-    -- Pointer (เส้นเดียว/ป้ายเดียว) [แก้ข้อ 2] ซ่อนเสมอเมื่อไม่มีเป้าหรือปิดระบบ
     local shown = false
     if State.PointerEnabled and tPlayer and tPart and tPart.Parent then
         local sp = cam:WorldToViewportPoint(tPart.Position)
@@ -876,11 +982,7 @@ end
 -- ============================================================================
 -- [8] MOVEMENT / SERVER
 -- ============================================================================
-local OrigStats = {
-    ws = nil,
-    jpPower = nil,
-    jpHeight = nil,
-}
+local OrigStats = { ws = nil, jpPower = nil, jpHeight = nil }
 
 local function applyCharacterStats()
     local char = LocalPlayer.Character
@@ -944,15 +1046,15 @@ local function serverHop()
     end)
 end
 
--- NoClip: cache รายการ part (ไม่เรียก GetDescendants ทุกเฟรม)
 local ncParts, ncChar, ncNext = {}, nil, 0
 local function noclipStep()
+    if State.Unloaded or not State.NoClip then return end
     local char = LocalPlayer.Character
     if not char then return end
     local now = os.clock()
     if char ~= ncChar or now > ncNext then
         ncChar = char
-        ncNext = now + 1.5
+        ncNext = now + 2
         table.clear(ncParts)
         for _, d in ipairs(char:GetDescendants()) do
             if d:IsA("BasePart") then ncParts[#ncParts + 1] = d end
@@ -964,6 +1066,20 @@ local function noclipStep()
     end
 end
 
+local ncConn = nil
+local function syncNoClip()
+    if State.NoClip and not State.Unloaded then
+        if not ncConn then
+            ncConn = RunService.Stepped:Connect(noclipStep)
+        end
+    elseif ncConn then
+        pcall(function() ncConn:Disconnect() end)
+        ncConn = nil
+        ncChar = nil
+        table.clear(ncParts)
+    end
+end
+
 local humGuard = nil
 local function attachHumanoidGuard()
     if humGuard then pcall(function() humGuard:Disconnect() end); humGuard = nil end
@@ -971,7 +1087,6 @@ local function attachHumanoidGuard()
     local hum = char and (char:FindFirstChildOfClass("Humanoid") or char:WaitForChild("Humanoid", 5))
     if not hum or State.Unloaded then return end
     humGuard = hum:GetPropertyChangedSignal("WalkSpeed"):Connect(function()
-        -- เฉพาะตอนเปิดใช้งานเท่านั้น (ไม่ไปทับ sprint ของเกมตอนปิด)
         if State.Unloaded or not State.WalkSpeedEnabled then return end
         if hum.WalkSpeed ~= State.WalkSpeed then hum.WalkSpeed = State.WalkSpeed end
     end)
@@ -1025,7 +1140,7 @@ local function serializeConfig()
     for key, def in pairs(DefaultConfig) do
         local v = State[key]
         if typeof(def) == "Color3" then
-            out[key] = { math.floor(v.R * 255 + 0.5), math.floor(v.G * 255 + 0.5), math.floor(v.B * 255 + 0.5) }
+            out[key] = { floor(v.R * 255 + 0.5), floor(v.G * 255 + 0.5), floor(v.B * 255 + 0.5) }
         else
             out[key] = v
         end
@@ -1099,7 +1214,6 @@ local function getAutoload()
     return nil
 end
 
--- โหลด config อัตโนมัติ "ก่อนสร้าง UI" เพื่อให้ UI เริ่มด้วยค่าที่เซฟไว้
 do
     ensureFolders()
     local auto = getAutoload()
@@ -1110,10 +1224,87 @@ do
 end
 
 -- ============================================================================
--- [10] RESET / UNLOAD
+-- [10] PERFORMANCE MONITOR (เปิด/ปิดได้จากแท็บ Performance)
 -- ============================================================================
-local UiBind = {}            -- [key] = { elem, kind }
-local IgnoreDropdowns = {}   -- { { dd = ..., key = ... } }
+local ErrStats = { render = 0, tick = 0, lastWarn = 0 }
+local MonState = { sg = nil, conn = nil, active = false }
+
+local function countMap(t) local n = 0; for _ in pairs(t) do n = n + 1 end; return n end
+local function luaMemMb()
+    local ok, kb = pcall(function() return collectgarbage("count") end)
+    if not ok or type(kb) ~= "number" then ok, kb = pcall(gcinfo) end
+    return (ok and type(kb) == "number") and kb / 1024 or -1
+end
+local function pingMs()
+    local ok, v = pcall(function() return Stats.Network.ServerStatsItem["Data Ping"]:GetValue() end)
+    return ok and v or -1
+end
+
+local function syncMonitor()
+    local want = State.MonitorEnabled and not State.Unloaded
+    if want == MonState.active then return end
+    MonState.active = want
+
+    if not want then
+        if MonState.conn then pcall(function() MonState.conn:Disconnect() end); MonState.conn = nil end
+        if MonState.sg then pcall(function() MonState.sg:Destroy() end); MonState.sg = nil end
+        return
+    end
+
+    local sg = Instance.new("ScreenGui")
+    sg.Name = "PhoomDev_Monitor"
+    sg.ResetOnSpawn = false
+    sg.DisplayOrder = 10001
+    parentGui(sg)
+    local lbl = Instance.new("TextLabel")
+    lbl.BackgroundColor3 = Color3.new(0, 0, 0)
+    lbl.BackgroundTransparency = 0.35
+    lbl.BorderSizePixel = 0
+    lbl.TextColor3 = Color3.new(1, 1, 1)
+    lbl.Font = Enum.Font.Code
+    lbl.TextSize = 13
+    lbl.TextXAlignment = Enum.TextXAlignment.Left
+    lbl.TextYAlignment = Enum.TextYAlignment.Top
+    lbl.Size = UDim2.fromOffset(250, 150)
+    lbl.Position = UDim2.fromOffset(8, 70)
+    lbl.Parent = sg
+    MonState.sg = sg
+
+    local frames, worst, spikes = 0, 0, 0
+    MonState.conn = RunService.RenderStepped:Connect(function(dt)
+        frames = frames + 1
+        if dt > worst then worst = dt end
+        if dt > 0.1 then spikes = spikes + 1 end
+    end)
+
+    task.spawn(function()
+        local start = os.clock()
+        while MonState.active and not State.Unloaded do
+            task.wait(1)
+            if not MonState.active or State.Unloaded then break end
+            local hls = 0
+            for _, info in pairs(Tracked) do
+                if info.hl and info.hl.Enabled then hls = hls + 1 end
+            end
+            local mins = (os.clock() - start) / 60
+            lbl.Text = string.format(
+                "PhoomDev Monitor  %.1f min\nFPS: %d   worst: %dms\nSpikes(>100ms): %d\nPing: %dms\n"
+                .. "Lua mem: %.1f MB\nTotal mem: %d MB\nPlayers: %d  Tracked: %d\nESP objs: %d  Chams: %d\n"
+                .. "Connections: %d\nErrors: render %d / tick %d",
+                mins, frames, floor(worst * 1000), spikes, floor(pingMs()),
+                luaMemMb(), floor(Stats:GetTotalMemoryUsageMb()),
+                #Players:GetPlayers() - 1, countMap(Tracked), countMap(EspObjs), hls,
+                #State.Connections, ErrStats.render, ErrStats.tick)
+            frames, worst = 0, 0
+        end
+    end)
+end
+
+-- ============================================================================
+-- [11] RESET / UNLOAD
+-- ============================================================================
+local UiBind = {}
+local IgnoreDropdowns = {}
 
 local function pushUi(key)
     local b = UiBind[key]
@@ -1128,7 +1319,7 @@ local function pushUi(key)
 end
 
 local function pushAllUi()
-    for key in pairs(UiBind) do pushUi(key) end -- [แก้ข้อ 4] sync ทุก element
+    for key in pairs(UiBind) do pushUi(key) end
     for _, item in ipairs(IgnoreDropdowns) do
         pcall(function()
             if item.dd.Select then item.dd:Select({}) end
@@ -1136,21 +1327,15 @@ local function pushAllUi()
     end
 end
 
-local function hideAllVisuals()
-    for _, e in pairs(EspObjs) do hideEntry(e) end
-    if FovObj then FovObj:Hide() end
-    if PtrLine then PtrLine:Hide() end
-    if PtrLabel then PtrLabel:Hide() end
-    for _, info in pairs(Tracked) do disableHighlight(info) end
-end
-
 local function forceResetAllToDefault()
     for k, v in pairs(DefaultConfig) do State[k] = v end
     State.EspIgnored = {}
     State.AimbotIgnored = {}
-    applyCharacterStats() -- flags ปิดแล้ว -> คืนค่าเดิมของเกม
+    applyCharacterStats()
     applyRenderMode()
     hideAllVisuals()
+    syncNoClip()
+    syncMonitor()
     pushAllUi()
 end
 
@@ -1161,7 +1346,11 @@ local function unloadEverything()
     State.Unloaded = true
     State.WalkSpeedEnabled = false
     State.JumpPowerEnabled = false
+    State.NoClip = false
+    State.MonitorEnabled = false
     pcall(applyCharacterStats)
+    pcall(syncNoClip)
+    pcall(syncMonitor)
     pcall(function() RunService:UnbindFromRenderStep("PhoomDev_Main") end)
     clearConnections()
     if humGuard then pcall(function() humGuard:Disconnect() end); humGuard = nil end
@@ -1178,20 +1367,21 @@ end
 ENV.PhoomDevUnload = unloadEverything
 
 -- ============================================================================
--- [11] RUNTIME LOOPS
+-- [12] RUNTIME LOOPS
 -- ============================================================================
 applyRenderMode(true)
+syncNoClip()
+syncMonitor()
 
--- Render: ผูกหลัง Camera script ของเกม [แก้ข้อ 8]
-local ErrStats = { render = 0, tick = 0, lastWarn = 0 }
 local function reportErr(kind, err)
     ErrStats[kind] = ErrStats[kind] + 1
     local now = os.clock()
-    if now - ErrStats.lastWarn > 5 then -- warn ไม่เกิน 1 ครั้ง / 5 วิ (กัน console spam)
+    if now - ErrStats.lastWarn > 5 then
         ErrStats.lastWarn = now
         warn("[PhoomDev] " .. kind .. " error (x" .. ErrStats[kind] .. "): " .. tostring(err))
     end
 end
+
 RunService:BindToRenderStep("PhoomDev_Main", Enum.RenderPriority.Camera.Value + 1, function(dt)
     local ok, err = pcall(onRender, dt)
     if not ok then reportErr("render", err) end
@@ -1207,11 +1397,6 @@ trackConnection(RunService.Heartbeat:Connect(function(dt)
     if not ok then reportErr("tick", err) end
 end))
 
-trackConnection(RunService.Stepped:Connect(function()
-    if State.Unloaded or not State.NoClip then return end
-    noclipStep()
-end))
-
 local function onPlayerRemoving(player)
     local info = Tracked[player]
     if info then destroyHighlight(info); Tracked[player] = nil end
@@ -1225,6 +1410,7 @@ trackConnection(Players.PlayerRemoving:Connect(onPlayerRemoving))
 trackConnection(LocalPlayer.CharacterAdded:Connect(function()
     if State.Unloaded then return end
     OrigStats = {}
+    ncChar = nil
     task.spawn(function()
         task.wait(0.25)
         if State.Unloaded then return end
@@ -1235,7 +1421,7 @@ end))
 task.spawn(attachHumanoidGuard)
 
 -- ============================================================================
--- [12] WINDUI  (ไม่มีปุ่ม PhoomDev UI ลอยแล้ว - ใช้ปุ่มเปิด/ปิดในตัว WindUI + RightShift)
+-- [13] WINDUI
 -- ============================================================================
 local WindUI = nil
 do
@@ -1270,7 +1456,6 @@ local Window = WindUI:CreateWindow({
 })
 WindowRef = Window
 
--- ---------- helpers สร้าง element + ผูกกับ State (ใช้ทั้ง reset และ config) ----------
 local function bindToggle(tab, key, title, desc, onChange)
     local elem = tab:Toggle({
         Title = title, Desc = desc,
@@ -1363,14 +1548,12 @@ local function queueRefresh()
     end)
 end
 
--- ============================================================================
 -- TAB: Visuals
--- ============================================================================
 local VisualTab = Window:Tab({ Title = "Visuals", Icon = "eye" })
 VisualTab:Section({ Title = "Player ESP" })
 bindToggle(VisualTab, "EspBox", "2D Box")
 bindColor(VisualTab, "BoxColor", "2D Box Color")
-bindToggle(VisualTab, "EspSkeleton", "Skeleton ESP", "วาดเฉพาะระยะ ≤ " .. SKELETON_MAX_DIST .. " studs")
+bindToggle(VisualTab, "EspSkeleton", "Skeleton ESP", "วาดเฉพาะ " .. SKELETON_MAX_TARGETS .. " คนใกล้สุด (≤ " .. SKELETON_MAX_DIST .. " studs)")
 bindColor(VisualTab, "SkeletonColor", "Skeleton Color")
 bindToggle(VisualTab, "EspName", "Player Name")
 bindToggle(VisualTab, "EspHealth", "Health Bar")
@@ -1387,9 +1570,7 @@ bindColor(VisualTab, "ChamsColor", "Chams Color")
 bindSlider(VisualTab, "ChamsTransparency", "Chams Transparency", 0, 1, 0.05)
 bindSlider(VisualTab, "ChamsMaxTargets", "Chams Max Targets", 1, MAX_HIGHLIGHTS, 1, "น้อย = ลื่นกว่า (Highlight กิน GPU มาก)")
 
--- ============================================================================
 -- TAB: Aimbot
--- ============================================================================
 local AimbotTab = Window:Tab({ Title = "Aimbot", Icon = "crosshair" })
 AimbotTab:Section({ Title = "Aim Assist" })
 bindToggle(AimbotTab, "AimbotEnabled", "Enable Aimbot")
@@ -1405,9 +1586,7 @@ AimbotTab:Section({ Title = "Aimbot Target Filter" })
 buildIgnoreDropdown(AimbotTab, "เลือกคนที่ไม่ล็อก (Ignore)", "AimbotIgnored")
 AimbotTab:Button({ Title = "🔄 รีเฟรชรายชื่อผู้เล่น", Callback = function() refreshIgnoreLists() end })
 
--- ============================================================================
 -- TAB: FOV & Pointer
--- ============================================================================
 local FovTab = Window:Tab({ Title = "FOV Circle", Icon = "circle-dot" })
 FovTab:Section({ Title = "FOV Circle" })
 bindToggle(FovTab, "AimbotFovEnabled", "Show FOV Circle", "เปิด = วาดวง และจำกัดการล็อกเฉพาะในวง | ปิด = ล็อกได้ทั้งจอ")
@@ -1420,16 +1599,14 @@ FovTab:Section({ Title = "Pointer Line (เส้นชี้เป้า)" })
 bindToggle(FovTab, "PointerEnabled", "Enable Pointer Line", "แสดงเส้นไปยังเป้าที่ใกล้ที่สุดเพียงคนเดียว")
 bindColor(FovTab, "PointerColor", "Pointer Color")
 
--- ============================================================================
 -- TAB: Player & Misc
--- ============================================================================
 local MiscTab = Window:Tab({ Title = "Player & Misc", Icon = "user" })
 MiscTab:Section({ Title = "Movement" })
 bindToggle(MiscTab, "WalkSpeedEnabled", "Custom WalkSpeed", nil, function() applyCharacterStats() end)
 bindSlider(MiscTab, "WalkSpeed", "WalkSpeed", 16, 150, 1, nil, function() applyCharacterStats() end)
 bindToggle(MiscTab, "JumpPowerEnabled", "Custom JumpPower", nil, function() applyCharacterStats() end)
 bindSlider(MiscTab, "JumpPower", "JumpPower", 50, 250, 1, nil, function() applyCharacterStats() end)
-bindToggle(MiscTab, "NoClip", "NoClip")
+bindToggle(MiscTab, "NoClip", "NoClip", nil, function() syncNoClip() end)
 
 MiscTab:Section({ Title = "Server" })
 MiscTab:Button({ Title = "Rejoin Server", Callback = function() rejoinServer() end })
@@ -1437,9 +1614,7 @@ MiscTab:Button({ Title = "Server Hop", Callback = function() serverHop() end })
 MiscTab:Button({ Title = "Reset All Features", Callback = function() forceResetAllToDefault() end })
 MiscTab:Button({ Title = "Unload UI & Script", Callback = function() unloadEverything() end })
 
--- ============================================================================
 -- TAB: Performance & Render
--- ============================================================================
 local PerfTab = Window:Tab({ Title = "Performance", Icon = "gauge" })
 PerfTab:Section({ Title = "Renderer (แก้ ESP/FOV ไม่ขึ้นบนมือถือ)" })
 bindDropdown(PerfTab, "RenderMode", "Render Mode", ENUMS.RenderMode, function() applyRenderMode() end)
@@ -1453,11 +1628,12 @@ bindSlider(PerfTab, "DrawOffsetY", "Draw Offset Y (Drawing เท่านั้
 PerfTab:Section({ Title = "ESP Performance" })
 bindSlider(PerfTab, "EspMaxTargets", "ESP Max Targets", 1, 50, 1, "จำกัดจำนวนคนที่วาด (ใกล้สุดก่อน)")
 bindSlider(PerfTab, "EspMaxDistance", "ESP Max Distance", 100, 3000, 50)
-bindSlider(PerfTab, "EspMaxFps", "ESP Update Rate (Hz)", 15, 120, 5, "120 = ไม่จำกัด | มือถือแนะนำ 30-45")
+bindSlider(PerfTab, "EspMaxFps", "ESP Update Rate (Hz)", 15, 120, 5, "120 = ไม่จำกัด | PC แนะนำ 60 | มือถือแนะนำ 30-45")
 
--- ============================================================================
+PerfTab:Section({ Title = "Debug" })
+bindToggle(PerfTab, "MonitorEnabled", "Performance Monitor", "แสดงหน้าต่างเช็ก FPS / Memory เพื่อหาจุดกระตุก", function() syncMonitor() end)
+
 -- TAB: Config
--- ============================================================================
 local ConfigTab = Window:Tab({ Title = "Config", Icon = "save" })
 ConfigTab:Section({ Title = "Save / Load" })
 
@@ -1497,6 +1673,8 @@ ConfigTab:Button({ Title = "📂 Load Config", Callback = function()
     applyRenderMode()
     pushAllUi()
     applyCharacterStats()
+    syncNoClip()
+    syncMonitor()
     notify("Config", "โหลดแล้ว: " .. sanitizeName(cfgName))
 end })
 
@@ -1522,87 +1700,12 @@ ConfigTab:Button({ Title = "❌ ยกเลิก Auto-Load", Callback = functi
     notify("Config", "ยกเลิก Auto-Load แล้ว")
 end })
 
--- ---------- รายชื่อผู้เล่นใน Ignore dropdown ----------
 task.spawn(refreshIgnoreLists)
 trackConnection(Players.PlayerAdded:Connect(queueRefresh))
 trackConnection(Players.PlayerRemoving:Connect(queueRefresh))
 
--- sync ค่าที่เพิ่ง autoload เข้ากับ element (บาง UI version ไม่ใช้ Default)
 task.defer(function()
     if not State.Unloaded then pushAllUi() end
 end)
 
-notify("PhoomDev Hub v11", IsMobile and "โหมดมือถือ: ใช้ปุ่มเปิดเมนูของ WindUI" or "กด RightShift เพื่อเปิด/ปิดเมนู")
-
--- ============================================================================
--- [13] PERFORMANCE MONITOR  (ตัวช่วยหาว่าอะไรโตขึ้นเรื่อยๆ ตามเวลา)
---      ปิดได้โดยเปลี่ยน MONITOR_ENABLED = false
--- ============================================================================
-local MONITOR_ENABLED = true
-if MONITOR_ENABLED then
-    local Stats = game:GetService("Stats")
-    local sg = Instance.new("ScreenGui")
-    sg.Name = "PhoomDev_Monitor"
-    sg.ResetOnSpawn = false
-    sg.DisplayOrder = 10001
-    parentGui(sg)
-    local lbl = Instance.new("TextLabel")
-    lbl.BackgroundColor3 = Color3.new(0, 0, 0)
-    lbl.BackgroundTransparency = 0.35
-    lbl.BorderSizePixel = 0
-    lbl.TextColor3 = Color3.new(1, 1, 1)
-    lbl.Font = Enum.Font.Code
-    lbl.TextSize = 13
-    lbl.TextXAlignment = Enum.TextXAlignment.Left
-    lbl.TextYAlignment = Enum.TextYAlignment.Top
-    lbl.Size = UDim2.fromOffset(250, 150)
-    lbl.Position = UDim2.fromOffset(8, 70)
-    lbl.Parent = sg
-
-    local frames, worst, spikes = 0, 0, 0
-    trackConnection(RunService.RenderStepped:Connect(function(dt)
-        frames = frames + 1
-        if dt > worst then worst = dt end
-        if dt > 0.1 then spikes = spikes + 1 end -- เฟรมที่ค้างเกิน 100ms = กระตุก
-    end))
-
-    local function count(t) local n = 0; for _ in pairs(t) do n = n + 1 end; return n end
-    local function luaMemMb()
-        local ok, kb = pcall(function() return collectgarbage("count") end)
-        if not ok or type(kb) ~= "number" then ok, kb = pcall(gcinfo) end
-        return (ok and type(kb) == "number") and kb / 1024 or -1
-    end
-    local function pingMs()
-        local ok, v = pcall(function() return Stats.Network.ServerStatsItem["Data Ping"]:GetValue() end)
-        return ok and v or -1
-    end
-
-    task.spawn(function()
-        local start = os.clock()
-        local nextLog = 30
-        while not State.Unloaded do
-            task.wait(1)
-            if State.Unloaded then break end
-            local hls = 0
-            for _, info in pairs(Tracked) do
-                if info.hl and info.hl.Enabled then hls = hls + 1 end
-            end
-            local mins = (os.clock() - start) / 60
-            local text = string.format(
-                "PhoomDev Monitor  %.1f min\nFPS: %d   worst: %dms\nSpikes(>100ms): %d\nPing: %dms\n"
-                .. "Lua mem: %.1f MB\nTotal mem: %d MB\nPlayers: %d  Tracked: %d\nESP objs: %d  Chams: %d\n"
-                .. "Connections: %d\nErrors: render %d / tick %d",
-                mins, frames, floor(worst * 1000), spikes, floor(pingMs()),
-                luaMemMb(), floor(Stats:GetTotalMemoryUsageMb()),
-                #Players:GetPlayers() - 1, count(Tracked), count(EspObjs), hls,
-                #State.Connections, ErrStats.render, ErrStats.tick)
-            lbl.Text = text
-            if os.clock() - start >= nextLog then
-                nextLog = nextLog + 30
-                print("[PhoomDev Monitor]\n" .. text)
-            end
-            frames, worst = 0, 0
-        end
-        pcall(function() sg:Destroy() end)
-    end)
-end
+notify("PhoomDev Hub v11.3", IsMobile and "โหมดมือถือ: ใช้ปุ่มเปิดเมนูของ WindUI" or "กด RightShift เพื่อเปิด/ปิดเมนู")
