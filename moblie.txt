@@ -1,5 +1,5 @@
 --!nonstrict
--- PhoomDev | Hub v11 (WindUI) - PC + Mobile
+-- PhoomDev | Hub v11.1 (WindUI) - PC + Mobile  [Optimized: ลดกระตุก/GC spike]
 -- + Dual renderer (Drawing / GUI fallback)  + Save Config  + Optimized loops
 -- + Wall Check, Aim Mode, ESP limits, bug fixes 1-13
 
@@ -27,7 +27,7 @@ local IsMobile = UserInputService.TouchEnabled and not UserInputService.Keyboard
 local MapHooks = {
     IsTargetValid = function(_player, character, humanoid)
         if humanoid.Health <= 0 then return false end
-        if character:FindFirstChildWhichIsA("ForceField", true) then return false end
+        if character:FindFirstChildOfClass("ForceField") then return false end
         return true
     end,
 }
@@ -59,6 +59,22 @@ do
     for _, b in ipairs(R6_BONES) do add(b[1]); add(b[2]) end
 end
 
+-- [OPT] ชื่อ part แบบไม่มีช่องว่าง คำนวณครั้งเดียว (เดิม gsub ทุกครั้งที่ rebuild)
+local NOSPACE = {}
+for _, n in ipairs(PART_NAMES) do
+    local s2 = (n:gsub("%s+", ""))
+    if s2 ~= n then NOSPACE[n] = s2 end
+end
+
+-- [OPT] สีคงที่ สร้างครั้งเดียว (เดิมสร้าง Color3 ใหม่ทุกเฟรม ทุกคน -> GC กระตุก)
+local COLOR_BLACK = Color3.new(0, 0, 0)
+local COLOR_WHITE = Color3.new(1, 1, 1)
+local COLOR_HPBG = Color3.fromRGB(15, 15, 15)
+local COLOR_DIST = Color3.fromRGB(220, 220, 220)
+
+local floor = math.floor
+local sqrt = math.sqrt
+
 local AIM_KEYS = { Head = "Head", HumanoidRootPart = "HumanoidRootPart", Torso = "__torso" }
 local ENUMS = {
     AimMode = { "Hold RMB", "Always" },
@@ -69,6 +85,8 @@ local ENUMS = {
 local SLOW_INTERVAL = 0.12      -- วินาที: งานหนัก (validate/sort/chams)
 local SKELETON_MAX_DIST = 350   -- skeleton วาดเฉพาะใกล้ (ลดภาระ)
 local MAX_HIGHLIGHTS = 30       -- Roblox จำกัด Highlight ~31 ตัว
+local REBUILD_BUDGET = 3        -- [OPT] rebuild cache ได้สูงสุดกี่คนต่อ tick (กันทุกคน rebuild พร้อมกัน)
+local MAX_WALL_RAYS = 6         -- [OPT] raycast wall check สูงสุดต่อเฟรม
 
 local DefaultConfig = {
     WalkSpeed = 16, WalkSpeedEnabled = false,
@@ -82,6 +100,7 @@ local DefaultConfig = {
     SkeletonColor = Color3.fromRGB(255, 255, 255),
     ChamsColor = Color3.fromRGB(255, 25, 25),
     ChamsTransparency = 0.40,
+    ChamsMaxTargets = IsMobile and 6 or 12, -- [OPT] Highlight กิน GPU มาก
     EspMaxDistance = 1000,
     EspMaxTargets = IsMobile and 12 or 25,
     EspMaxFps = IsMobile and 45 or 120, -- 120 = ไม่จำกัด
@@ -161,8 +180,8 @@ end
 local function findPartCompat(character, name)
     local part = character:FindFirstChild(name)
     if part and part:IsA("BasePart") then return part end
-    local noSpace = name:gsub("%s+", "")
-    if noSpace ~= name then
+    local noSpace = NOSPACE[name]
+    if noSpace then
         part = character:FindFirstChild(noSpace)
         if part and part:IsA("BasePart") then return part end
     end
@@ -237,10 +256,14 @@ function GLine.new()
 end
 function GLine:Update(x1, y1, x2, y2, color, th)
     local f = self.f
-    local dx, dy = x2 - x1, y2 - y1
-    f.Position = UDim2.fromOffset((x1 + x2) * 0.5, (y1 + y2) * 0.5)
-    f.Size = UDim2.fromOffset(math.sqrt(dx * dx + dy * dy), th)
-    f.Rotation = math.deg(math.atan2(dy, dx))
+    x1, y1, x2, y2 = floor(x1 + 0.5), floor(y1 + 0.5), floor(x2 + 0.5), floor(y2 + 0.5)
+    if x1 ~= self.x1 or y1 ~= self.y1 or x2 ~= self.x2 or y2 ~= self.y2 or th ~= self.th then
+        self.x1, self.y1, self.x2, self.y2, self.th = x1, y1, x2, y2, th
+        local dx, dy = x2 - x1, y2 - y1
+        f.Position = UDim2.fromOffset((x1 + x2) * 0.5, (y1 + y2) * 0.5)
+        f.Size = UDim2.fromOffset(sqrt(dx * dx + dy * dy), th)
+        f.Rotation = math.deg(math.atan2(dy, dx))
+    end
     if self.col ~= color then self.col = color; f.BackgroundColor3 = color end
     if not self.vis then self.vis = true; f.Visible = true end
 end
@@ -259,8 +282,9 @@ function GBox.new()
 end
 function GBox:Update(x, y, w, h, color, th)
     local f = self.f
-    f.Position = UDim2.fromOffset(x, y)
-    f.Size = UDim2.fromOffset(w, h)
+    x, y, w, h = floor(x + 0.5), floor(y + 0.5), floor(w + 0.5), floor(h + 0.5)
+    if x ~= self.x or y ~= self.y then self.x, self.y = x, y; f.Position = UDim2.fromOffset(x, y) end
+    if w ~= self.w or h ~= self.h then self.w, self.h = w, h; f.Size = UDim2.fromOffset(w, h) end
     if self.col ~= color then self.col = color; self.st.Color = color end
     if self.th ~= th then self.th = th; self.st.Thickness = th end
     if not self.vis then self.vis = true; f.Visible = true end
@@ -286,7 +310,8 @@ end
 function GText:Update(text, x, y, color)
     local l = self.f
     if self.txt ~= text then self.txt = text; l.Text = text end
-    l.Position = UDim2.fromOffset(x, y)
+    x, y = floor(x + 0.5), floor(y + 0.5)
+    if x ~= self.x or y ~= self.y then self.x, self.y = x, y; l.Position = UDim2.fromOffset(x, y) end
     if self.col ~= color then self.col = color; l.TextColor3 = color end
     if not self.vis then self.vis = true; l.Visible = true end
 end
@@ -309,8 +334,9 @@ function GCircle.new()
 end
 function GCircle:Update(x, y, r, color, th)
     local f = self.f
-    f.Position = UDim2.fromOffset(x, y)
-    f.Size = UDim2.fromOffset(r * 2, r * 2)
+    x, y = floor(x + 0.5), floor(y + 0.5)
+    if x ~= self.x or y ~= self.y then self.x, self.y = x, y; f.Position = UDim2.fromOffset(x, y) end
+    if r ~= self.rad then self.rad = r; f.Size = UDim2.fromOffset(r * 2, r * 2) end
     if self.col ~= color then self.col = color; self.st.Color = color end
     if self.th ~= th then self.th = th; self.st.Thickness = th end
     if not self.vis then self.vis = true; f.Visible = true end
@@ -332,8 +358,10 @@ function DLine.new()
 end
 function DLine:Update(x1, y1, x2, y2, color, th)
     local r, oy = self.r, State.DrawOffsetY
-    r.From = Vector2.new(x1, y1 + oy)
-    r.To = Vector2.new(x2, y2 + oy)
+    x1, y1 = floor(x1 + 0.5), floor(y1 + oy + 0.5)
+    x2, y2 = floor(x2 + 0.5), floor(y2 + oy + 0.5)
+    if x1 ~= self.x1 or y1 ~= self.y1 then self.x1, self.y1 = x1, y1; r.From = Vector2.new(x1, y1) end
+    if x2 ~= self.x2 or y2 ~= self.y2 then self.x2, self.y2 = x2, y2; r.To = Vector2.new(x2, y2) end
     if self.col ~= color then self.col = color; r.Color = color end
     if self.th ~= th then self.th = th; r.Thickness = th end
     if not self.vis then self.vis = true; r.Visible = true end
@@ -348,8 +376,10 @@ function DBox.new()
 end
 function DBox:Update(x, y, w, h, color, th)
     local r = self.r
-    r.Position = Vector2.new(x, y + State.DrawOffsetY)
-    r.Size = Vector2.new(w, h)
+    x, y = floor(x + 0.5), floor(y + State.DrawOffsetY + 0.5)
+    w, h = floor(w + 0.5), floor(h + 0.5)
+    if x ~= self.x or y ~= self.y then self.x, self.y = x, y; r.Position = Vector2.new(x, y) end
+    if w ~= self.w or h ~= self.h then self.w, self.h = w, h; r.Size = Vector2.new(w, h) end
     if self.col ~= color then self.col = color; r.Color = color end
     if self.th ~= th then self.th = th; r.Thickness = th end
     if not self.vis then self.vis = true; r.Visible = true end
@@ -368,7 +398,8 @@ end
 function DText:Update(text, x, y, color)
     local r = self.r
     if self.txt ~= text then self.txt = text; r.Text = text end
-    r.Position = Vector2.new(x, y + State.DrawOffsetY)
+    x, y = floor(x + 0.5), floor(y + State.DrawOffsetY + 0.5)
+    if x ~= self.x or y ~= self.y then self.x, self.y = x, y; r.Position = Vector2.new(x, y) end
     if self.col ~= color then self.col = color; r.Color = color end
     if not self.vis then self.vis = true; r.Visible = true end
 end
@@ -383,8 +414,9 @@ function DCircle.new()
 end
 function DCircle:Update(x, y, rad, color, th)
     local r = self.r
-    r.Position = Vector2.new(x, y + State.DrawOffsetY)
-    r.Radius = rad
+    x, y = floor(x + 0.5), floor(y + State.DrawOffsetY + 0.5)
+    if x ~= self.x or y ~= self.y then self.x, self.y = x, y; r.Position = Vector2.new(x, y) end
+    if rad ~= self.rad then self.rad = rad; r.Radius = rad end
     if self.col ~= color then self.col = color; r.Color = color end
     if self.th ~= th then self.th = th; r.Thickness = th end
     if not self.vis then self.vis = true; r.Visible = true end
@@ -472,7 +504,8 @@ local function buildInfo(info, char)
     info.char = char
     info.root = char:FindFirstChild("HumanoidRootPart")
     info.hum = char:FindFirstChildOfClass("Humanoid")
-    local parts = {}
+    local parts = info.parts or {}
+    table.clear(parts)
     for _, n in ipairs(PART_NAMES) do
         local p = findPartCompat(char, n)
         if p then parts[n] = p end
@@ -481,7 +514,9 @@ local function buildInfo(info, char)
     info.parts = parts
     info.head = parts.Head
     info.r15 = parts.UpperTorso ~= nil
-    info.rebuildAt = os.clock() + 3
+    info.displayName = nil
+    -- [OPT] สุ่มเวลา rebuild 2.5-4.5 วิ เพื่อไม่ให้ทุกคน rebuild ในเฟรมเดียวกัน (สาเหตุกระตุกเป็นจังหวะ)
+    info.rebuildAt = os.clock() + 2.5 + math.random() * 2
 end
 
 local function disableHighlight(info)
@@ -503,14 +538,17 @@ local function ensureHighlight(info)
         hl.Adornee = info.char
         hl.Parent = info.char
         info.hl = hl
+        info.hlCol, info.hlTr = nil, nil
     end
-    hl.FillColor = State.ChamsColor
-    hl.OutlineColor = State.ChamsColor
-    hl.FillTransparency = State.ChamsTransparency
-    hl.Enabled = true
+    local col, tr = State.ChamsColor, State.ChamsTransparency
+    if info.hlCol ~= col then info.hlCol = col; hl.FillColor = col; hl.OutlineColor = col end
+    if info.hlTr ~= tr then info.hlTr = tr; hl.FillTransparency = tr end
+    if not hl.Enabled then hl.Enabled = true end
 end
 
 local slowTickId = 0
+local EspList = {}
+local function byDist(a, b) return a.dist < b.dist end
 local function slowTick()
     slowTickId = slowTickId + 1
     local cam = Workspace.CurrentCamera
@@ -523,8 +561,10 @@ local function slowTick()
     local anyEsp = espAny()
     local needed = anyEsp or State.PointerEnabled or State.AimbotEnabled
     local origin = cam and cam.CFrame.Position or Vector3.new()
-    local espList = {}
+    local espList = EspList
+    table.clear(espList)
     local now = os.clock()
+    local rebuilds = 0
 
     for _, player in ipairs(Players:GetPlayers()) do
         if player ~= LocalPlayer then
@@ -535,7 +575,10 @@ local function slowTick()
 
             local char = player.Character
             if needed and char then
-                if info.char ~= char or not info.root or not info.root.Parent or now > (info.rebuildAt or 0) then
+                if info.char ~= char or not info.root or not info.root.Parent then
+                    buildInfo(info, char) -- ตัวละครใหม่/หาย: rebuild ทันที
+                elseif now > (info.rebuildAt or 0) and rebuilds < REBUILD_BUDGET then
+                    rebuilds = rebuilds + 1
                     buildInfo(info, char)
                 end
                 local root, hum = info.root, info.hum
@@ -554,12 +597,13 @@ local function slowTick()
     end
 
     -- เลือก N คนใกล้สุดสำหรับ ESP  (ลด lag มือถือ)
-    table.sort(espList, function(a, b) return a.dist < b.dist end)
+    table.sort(espList, byDist)
     local chamCount = 0
+    local chamMax = math.min(State.ChamsMaxTargets, MAX_HIGHLIGHTS)
     for i, info in ipairs(espList) do
         if i <= State.EspMaxTargets then
             info.espOk = true
-            if State.EspChams and chamCount < MAX_HIGHLIGHTS then
+            if State.EspChams and chamCount < chamMax then
                 chamCount = chamCount + 1
                 info.chamTick = slowTickId
                 ensureHighlight(info)
@@ -633,7 +677,7 @@ local function drawEntry(e, player, info, cam, vp, camPos)
     e.shown = true
 
     if State.EspBox then
-        e.boxO:Update(x, y, w, h, Color3.new(0, 0, 0), 3)
+        e.boxO:Update(x, y, w, h, COLOR_BLACK, 3)
         e.box:Update(x, y, w, h, State.BoxColor, 1)
     else
         e.boxO:Hide(); e.box:Hide()
@@ -641,23 +685,30 @@ local function drawEntry(e, player, info, cam, vp, camPos)
 
     if State.EspHealth then
         local r = math.clamp(hum.Health / math.max(hum.MaxHealth, 1), 0, 1)
+        local rq = floor(r * 50 + 0.5) -- สร้างสีใหม่เฉพาะตอนเลือดเปลี่ยน (ทีละ 2%)
+        if e.hpQ ~= rq then
+            e.hpQ = rq
+            e.hpCol = Color3.fromRGB(floor(255 * (1 - r)), floor(255 * r), 40)
+        end
         local bx = x - 5
-        e.hpBg:Update(bx, y - 1, bx, y + h + 1, Color3.fromRGB(15, 15, 15), 3)
-        e.hp:Update(bx, y + h - h * r, bx, y + h,
-            Color3.fromRGB(math.floor(255 * (1 - r)), math.floor(255 * r), 40), 1.5)
+        e.hpBg:Update(bx, y - 1, bx, y + h + 1, COLOR_HPBG, 3)
+        e.hp:Update(bx, y + h - h * r, bx, y + h, e.hpCol, 1.5)
     else
         e.hpBg:Hide(); e.hp:Hide()
     end
 
     if State.EspName then
-        e.name:Update(player.DisplayName, cx, y - 16, Color3.new(1, 1, 1))
+        local dn = info.displayName
+        if not dn then dn = player.DisplayName; info.displayName = dn end
+        e.name:Update(dn, cx, y - 16, COLOR_WHITE)
     else
         e.name:Hide()
     end
 
     if State.EspDistance then
-        local d = math.floor((rp - camPos).Magnitude)
-        e.dist:Update("[" .. d .. "m]", cx, y + h + 2, Color3.fromRGB(220, 220, 220))
+        local d = floor((rp - camPos).Magnitude)
+        if e.lastD ~= d then e.lastD = d; e.distStr = "[" .. d .. "m]" end -- สร้าง string เฉพาะตอนระยะเปลี่ยน
+        e.dist:Update(e.distStr, cx, y + h + 2, COLOR_DIST)
     else
         e.dist:Hide()
     end
@@ -702,12 +753,21 @@ end
 -- ============================================================================
 -- [7] AIMBOT + POINTER + FOV
 -- ============================================================================
-local function pickTarget(cam, cx, cy)
+local CandPool, CandList = {}, {}
+local function candLess(a, b) return a.mag < b.mag end
+local LockedPlayer = nil
+
+-- [OPT] เลือกเป้า: หา candidate ใน FOV ก่อน -> raycast เฉพาะตัวใกล้กลางจอ (ไม่เกิน MAX_WALL_RAYS)
+-- + sticky target: ถ้ายังกดเล็งอยู่และเป้าเดิมยังใช้ได้ จะไม่สลับเป้าไปมา (สาเหตุกล้องกระชาก)
+local function pickTarget(cam, cx, cy, prefer)
     local aimKey = AIM_KEYS[State.AimbotPart] or "Head"
-    local bestMag = State.AimbotFovEnabled and State.AimbotFovRadius or math.huge
+    local fov = State.AimbotFovEnabled and State.AimbotFovRadius or math.huge
     local camPos = cam.CFrame.Position
     local wall = State.AimbotWallCheck
-    local bestPlayer, bestPart
+    local bestMag, bestPlayer, bestPart = fov, nil, nil
+    local prefPart, prefChar
+    local n = 0
+    table.clear(CandList)
     for player, info in pairs(Tracked) do
         if info.aimOk and info.parts then
             local part = info.parts[aimKey]
@@ -715,17 +775,37 @@ local function pickTarget(cam, cx, cy)
                 local sp, on = cam:WorldToViewportPoint(part.Position)
                 if on and sp.Z > 0 then
                     local dx, dy = sp.X - cx, sp.Y - cy
-                    local mag = math.sqrt(dx * dx + dy * dy)
-                    if mag < bestMag and (not wall or isVisible(camPos, part, info.char)) then
-                        bestMag = mag
-                        bestPlayer = player
-                        bestPart = part
+                    local mag = sqrt(dx * dx + dy * dy)
+                    if mag < fov then
+                        if player == prefer then prefPart, prefChar = part, info.char end
+                        if wall then
+                            n = n + 1
+                            local c = CandPool[n]
+                            if not c then c = {}; CandPool[n] = c end
+                            c.mag, c.player, c.part, c.char = mag, player, part, info.char
+                            CandList[n] = c
+                        elseif mag < bestMag then
+                            bestMag, bestPlayer, bestPart = mag, player, part
+                        end
                     end
                 end
             end
         end
     end
-    return bestPlayer, bestPart
+
+    if prefPart and (not wall or isVisible(camPos, prefPart, prefChar)) then
+        return prefer, prefPart
+    end
+    if not wall then return bestPlayer, bestPart end
+
+    table.sort(CandList, candLess)
+    for i = 1, math.min(n, MAX_WALL_RAYS) do
+        local c = CandList[i]
+        if c.player ~= prefer and isVisible(camPos, c.part, c.char) then
+            return c.player, c.part
+        end
+    end
+    return nil, nil
 end
 
 local function isAimActive()
@@ -746,8 +826,9 @@ local function onRender(dt)
     local aimActive = isAimActive()
     local tPlayer, tPart
     if aimActive or State.PointerEnabled then
-        tPlayer, tPart = pickTarget(cam, cx, cy)
+        tPlayer, tPart = pickTarget(cam, cx, cy, aimActive and LockedPlayer or nil)
     end
+    LockedPlayer = aimActive and tPlayer or nil
 
     -- Aimbot (ทำก่อนวาด เพื่อให้ ESP/Pointer ตรงกับกล้องล่าสุด)
     if aimActive and tPart then
@@ -1303,6 +1384,7 @@ VisualTab:Section({ Title = "Chams" })
 bindToggle(VisualTab, "EspChams", "Chams", "สูงสุด " .. MAX_HIGHLIGHTS .. " คนใกล้สุด (ข้อจำกัด Roblox)")
 bindColor(VisualTab, "ChamsColor", "Chams Color")
 bindSlider(VisualTab, "ChamsTransparency", "Chams Transparency", 0, 1, 0.05)
+bindSlider(VisualTab, "ChamsMaxTargets", "Chams Max Targets", 1, MAX_HIGHLIGHTS, 1, "น้อย = ลื่นกว่า (Highlight กิน GPU มาก)")
 
 -- ============================================================================
 -- TAB: Aimbot
