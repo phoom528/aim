@@ -1,5 +1,5 @@
 --!nonstrict
--- PhoomDev | Hub v11.1 (WindUI) - PC + Mobile  [Optimized: ลดกระตุก/GC spike]
+-- PhoomDev | Hub v11.2 (WindUI) - PC + Mobile  [Optimized: ลดกระตุก/GC spike]
 -- + Dual renderer (Drawing / GUI fallback)  + Save Config  + Optimized loops
 -- + Wall Check, Aim Mode, ESP limits, bug fixes 1-13
 
@@ -1183,27 +1183,28 @@ ENV.PhoomDevUnload = unloadEverything
 applyRenderMode(true)
 
 -- Render: ผูกหลัง Camera script ของเกม [แก้ข้อ 8]
-local lastRenderErr = nil
+local ErrStats = { render = 0, tick = 0, lastWarn = 0 }
+local function reportErr(kind, err)
+    ErrStats[kind] = ErrStats[kind] + 1
+    local now = os.clock()
+    if now - ErrStats.lastWarn > 5 then -- warn ไม่เกิน 1 ครั้ง / 5 วิ (กัน console spam)
+        ErrStats.lastWarn = now
+        warn("[PhoomDev] " .. kind .. " error (x" .. ErrStats[kind] .. "): " .. tostring(err))
+    end
+end
 RunService:BindToRenderStep("PhoomDev_Main", Enum.RenderPriority.Camera.Value + 1, function(dt)
     local ok, err = pcall(onRender, dt)
-    if not ok and err ~= lastRenderErr then
-        lastRenderErr = err
-        warn("[PhoomDev] render error: " .. tostring(err))
-    end
+    if not ok then reportErr("render", err) end
 end)
 
 local slowAcc = 0
-local lastSlowErr = nil
 trackConnection(RunService.Heartbeat:Connect(function(dt)
     if State.Unloaded then return end
     slowAcc = slowAcc + dt
     if slowAcc < SLOW_INTERVAL then return end
     slowAcc = 0
     local ok, err = pcall(slowTick)
-    if not ok and err ~= lastSlowErr then
-        lastSlowErr = err
-        warn("[PhoomDev] tick error: " .. tostring(err))
-    end
+    if not ok then reportErr("tick", err) end
 end))
 
 trackConnection(RunService.Stepped:Connect(function()
@@ -1532,3 +1533,76 @@ task.defer(function()
 end)
 
 notify("PhoomDev Hub v11", IsMobile and "โหมดมือถือ: ใช้ปุ่มเปิดเมนูของ WindUI" or "กด RightShift เพื่อเปิด/ปิดเมนู")
+
+-- ============================================================================
+-- [13] PERFORMANCE MONITOR  (ตัวช่วยหาว่าอะไรโตขึ้นเรื่อยๆ ตามเวลา)
+--      ปิดได้โดยเปลี่ยน MONITOR_ENABLED = false
+-- ============================================================================
+local MONITOR_ENABLED = true
+if MONITOR_ENABLED then
+    local Stats = game:GetService("Stats")
+    local sg = Instance.new("ScreenGui")
+    sg.Name = "PhoomDev_Monitor"
+    sg.ResetOnSpawn = false
+    sg.DisplayOrder = 10001
+    parentGui(sg)
+    local lbl = Instance.new("TextLabel")
+    lbl.BackgroundColor3 = Color3.new(0, 0, 0)
+    lbl.BackgroundTransparency = 0.35
+    lbl.BorderSizePixel = 0
+    lbl.TextColor3 = Color3.new(1, 1, 1)
+    lbl.Font = Enum.Font.Code
+    lbl.TextSize = 13
+    lbl.TextXAlignment = Enum.TextXAlignment.Left
+    lbl.TextYAlignment = Enum.TextYAlignment.Top
+    lbl.Size = UDim2.fromOffset(250, 150)
+    lbl.Position = UDim2.fromOffset(8, 70)
+    lbl.Parent = sg
+
+    local frames, worst, spikes = 0, 0, 0
+    trackConnection(RunService.RenderStepped:Connect(function(dt)
+        frames = frames + 1
+        if dt > worst then worst = dt end
+        if dt > 0.1 then spikes = spikes + 1 end -- เฟรมที่ค้างเกิน 100ms = กระตุก
+    end))
+
+    local function count(t) local n = 0; for _ in pairs(t) do n = n + 1 end; return n end
+    local function luaMemMb()
+        local ok, kb = pcall(function() return collectgarbage("count") end)
+        if not ok or type(kb) ~= "number" then ok, kb = pcall(gcinfo) end
+        return (ok and type(kb) == "number") and kb / 1024 or -1
+    end
+    local function pingMs()
+        local ok, v = pcall(function() return Stats.Network.ServerStatsItem["Data Ping"]:GetValue() end)
+        return ok and v or -1
+    end
+
+    task.spawn(function()
+        local start = os.clock()
+        local nextLog = 30
+        while not State.Unloaded do
+            task.wait(1)
+            if State.Unloaded then break end
+            local hls = 0
+            for _, info in pairs(Tracked) do
+                if info.hl and info.hl.Enabled then hls = hls + 1 end
+            end
+            local mins = (os.clock() - start) / 60
+            local text = string.format(
+                "PhoomDev Monitor  %.1f min\nFPS: %d   worst: %dms\nSpikes(>100ms): %d\nPing: %dms\n"
+                .. "Lua mem: %.1f MB\nTotal mem: %d MB\nPlayers: %d  Tracked: %d\nESP objs: %d  Chams: %d\n"
+                .. "Connections: %d\nErrors: render %d / tick %d",
+                mins, frames, floor(worst * 1000), spikes, floor(pingMs()),
+                luaMemMb(), floor(Stats:GetTotalMemoryUsageMb()),
+                #Players:GetPlayers() - 1, count(Tracked), count(EspObjs), hls,
+                #State.Connections, ErrStats.render, ErrStats.tick)
+            lbl.Text = text
+            if os.clock() - start >= nextLog then
+                nextLog = nextLog + 30
+                print("[PhoomDev Monitor]\n" .. text)
+            end
+            frames, worst = 0, 0
+        end
+        pcall(function() sg:Destroy() end)
+    end)
+end
